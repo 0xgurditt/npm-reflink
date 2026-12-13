@@ -4186,6 +4186,1077 @@ function preloadIsolatedReifier(fs, path, npmDir) {
   debugLog('getKey cache applied');
 }
 
+// Keywords after which a `/` starts a regular expression literal instead of a division.
+const REGEX_AFTER_KEYWORDS = new Set([
+  'await',
+  'case',
+  'delete',
+  'do',
+  'else',
+  'in',
+  'instanceof',
+  'new',
+  'of',
+  'return',
+  'throw',
+  'typeof',
+  'void',
+  'yield',
+]);
+
+// Returns `source` with `//` and `/* */` comments removed (a multi-line block comment keeps its
+// newlines) and trailing spaces trimmed from every line. Strings, templates and regular
+// expressions are copied as-is, so a `//` inside one can't hide the code after it. Returns null
+// when the source ends inside a string, template, regular expression, comment or open brace.
+function stripJsComments(source) {
+  const n = source.length;
+  const special = /[/'"`{}]/g;
+  const braces = [];
+  let out = '';
+  let i = 0;
+  while (i < n) {
+    special.lastIndex = i;
+    const found = special.exec(source);
+    if (!found) {
+      out += source.slice(i);
+      break;
+    }
+    out += source.slice(i, found.index);
+    i = found.index;
+    const c = source[i];
+    const next = source[i + 1];
+    if (c === '/' && next === '/') {
+      const nl = source.indexOf('\n', i);
+      i = nl === -1 ? n : nl;
+    } else if (c === '/' && next === '*') {
+      const close = source.indexOf('*/', i + 2);
+      if (close === -1) {
+        return null;
+      }
+      const comment = source.slice(i, close + 2);
+      out += comment.includes('\n') ? comment.replace(/[^\n]/g, '') : ' ';
+      i = close + 2;
+    } else if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < n && source[j] !== c) {
+        if (source[j] === '\n') {
+          return null;
+        }
+        j += source[j] === '\\' ? 2 : 1;
+      }
+      if (j >= n) {
+        return null;
+      }
+      out += source.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === '`' || (c === '}' && braces[braces.length - 1] === '`')) {
+      if (c === '}') {
+        braces.pop();
+      }
+      let j = i + 1;
+      while (j < n && source[j] !== '`' && !(source[j] === '$' && source[j + 1] === '{')) {
+        j += source[j] === '\\' ? 2 : 1;
+      }
+      if (j >= n) {
+        return null;
+      }
+      if (source[j] === '`') {
+        out += source.slice(i, j + 1);
+        i = j + 1;
+      } else {
+        braces.push('`');
+        out += source.slice(i, j + 2);
+        i = j + 2;
+      }
+    } else if (c === '/' && regexMayStartAfter(out)) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < n && (inClass || source[j] !== '/')) {
+        if (source[j] === '\n') {
+          return null;
+        }
+        if (source[j] === '\\') {
+          j += 1;
+        } else if (source[j] === '[') {
+          inClass = true;
+        } else if (source[j] === ']') {
+          inClass = false;
+        }
+        j += 1;
+      }
+      if (j >= n) {
+        return null;
+      }
+      j += 1;
+      while (j < n && /[a-z]/i.test(source[j])) {
+        j += 1;
+      }
+      out += source.slice(i, j);
+      i = j;
+    } else {
+      if (c === '{') {
+        braces.push('{');
+      } else if (c === '}' && braces.pop() !== '{') {
+        return null;
+      }
+      out += c;
+      i += 1;
+    }
+  }
+  if (braces.length !== 0) {
+    return null;
+  }
+  return out.replace(/[ \t]+$/gm, '');
+}
+
+// Whether a `/` after the code in `out` starts a regular expression rather than a division:
+// after an operator, an opening bracket, a statement boundary or a keyword such as `return`.
+function regexMayStartAfter(out) {
+  let k = out.length - 1;
+  while (k >= 0 && /\s/.test(out[k])) {
+    k -= 1;
+  }
+  if (k < 0) {
+    return true;
+  }
+  if (/[\w$#]/.test(out[k])) {
+    let start = k;
+    while (start > 0 && /[\w$#]/.test(out[start - 1])) {
+      start -= 1;
+    }
+    return REGEX_AFTER_KEYWORDS.has(out.slice(start, k + 1));
+  }
+  return '(,=:[!&|?{};+-*%<>~^'.includes(out[k]);
+}
+
+// The body of the class method whose header line is `header`, which must appear exactly once,
+// starting with the header's newline. npm's `reify.js` indents methods by two spaces, so the
+// first `\n  }\n` after the header closes the body.
+function reifyMethodSpan(code, header) {
+  const start = code.indexOf(header);
+  if (start === -1 || code.indexOf(header, start + 1) !== -1) {
+    return null;
+  }
+  const bodyStart = start + header.length;
+  const end = code.indexOf('\n  }\n', bodyStart - 1);
+  if (end === -1) {
+    return null;
+  }
+  return { start, end: end + '\n  }'.length, body: code.slice(bodyStart - 1, end) };
+}
+
+// Removes every match of `re` (global) from `text`; returns the rest and the match count.
+function dropAll(text, re) {
+  let count = 0;
+  const rest = text.replace(re, () => {
+    count += 1;
+    return '';
+  });
+  return { rest, count };
+}
+
+// The block of the 4-space-indented statement whose opening line matches `guard` within a method
+// body, up to its closing `\n    }` line (or `\n    } else {`). Returns null when absent.
+function reifyStatementBlock(body, guard, close = '\n    }\n') {
+  const m = guard.exec(body);
+  if (!m) {
+    return null;
+  }
+  const from = m.index + m[0].length;
+  const end = body.indexOf(close, from - 1);
+  if (end === -1) {
+    return null;
+  }
+  return { start: m.index, end: end + close.length, block: body.slice(from, end) };
+}
+
+// Whether Arborist's `reify.js` only reads the root of `this.actualTree` during an unfiltered,
+// non-global `install-strategy=linked` reify. The linked loadActual skip hands reify a root-only
+// `actualTree`, so every `actualTree` reference in the whole file, comments aside, must be one
+// of the sites audited on npm 10.9.11, 11.19.1, 11.21.3 and 12.2.3:
+//   - `reify()` passes it to `#buildLinkedActualForDiff` inside `if (linked)`, and reads it in
+//     the `filterSet.size && !linked` reconciliation block, which linked installs skip;
+//   - after `this.actualTree = this.idealTree`, `reify()` reads only the ideal tree;
+//   - `[_diffTrees]` reads it in the global block, under `!this.#linkedActualForDiff`, behind
+//     `includeRootDeps` (false without workspace filters) and as the `Diff.calculate` fallback;
+//   - `#buildLinkedActualForDiff` reads only root properties and replaces the children.
+// Any other reference, in these methods or elsewhere, rejects: a new consumer would see only the
+// root. The `#linkedActualForDiff` wrapper must also cover every diff, so its whole lifecycle is
+// audited the same way: the class field, one build in `if (linked)` immediately before the diff
+// and `#reifyPackages` (whose bundle and shrinkwrap reloads call `[_diffTrees]` again), one reset
+// after them, a builder that always returns the wrapper, and read-only uses in `[_diffTrees]`.
+// Every path to `[_diffTrees]` is closed too (`diffTreesCallersAudited`), so no helper can diff
+// after the reset.
+// npm 10.0.0 has no `#buildLinkedActualForDiff` and rejects. Read-only feature check; it does not
+// patch Arborist's source.
+function reifyIgnoresLinkedActualChildren(text) {
+  if (typeof text !== 'string') {
+    return false;
+  }
+  // Line endings don't change what the code does; accept a CRLF checkout too.
+  const code = stripJsComments(text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text);
+  if (code === null) {
+    return false;
+  }
+  const reify = reifyMethodSpan(code, '\n  async reify (options = {}) {\n');
+  const diffTrees = reifyMethodSpan(code, '\n  [_diffTrees] () {\n');
+  const builder = reifyMethodSpan(
+    code,
+    '\n  #buildLinkedActualForDiff (idealTree, actualTree) {\n',
+  );
+  if (!reify || !diffTrees || !builder) {
+    return false;
+  }
+  const spans = [reify, diffTrees, builder].sort((a, b) => a.start - b.start);
+  if (spans[0].end > spans[1].start || spans[1].end > spans[2].start) {
+    return false;
+  }
+  let outside = code.slice(0, spans[0].start);
+  for (let k = 0; k < spans.length; k += 1) {
+    outside += code.slice(spans[k].end, k + 1 < spans.length ? spans[k + 1].start : code.length);
+  }
+  if (
+    /\bactualTree\b/.test(outside) ||
+    !outsideKeepsLinkedLifecycle(outside) ||
+    !diffTreesCallersAudited(code, { reify, diffTrees, builder })
+  ) {
+    return false;
+  }
+  return (
+    reifyBodyReadsOnlyRoot(reify.body) &&
+    diffTreesReadsOnlyRoot(diffTrees.body) &&
+    builderReadsOnlyRoot(builder.body)
+  );
+}
+
+// `linked` as npm 10.9 (no `!this.options.global &&`) and npm 11 and later define it in `reify()`.
+const REIFY_LINKED_DEFINITION = new RegExp(
+  String.raw`\n {4}const linked = (?:!this\.options\.global &&\s+)?` +
+    String.raw`\(options\.installStrategy \|\| this\.options\.installStrategy\) === 'linked'\n`,
+);
+
+// npm's `if (linked) { ... }` block, statement for statement, followed directly by the diff and
+// `#reifyPackages`: npm 10.9 logs a warning, npm 11 and later keep `isolatedTree` and the audit
+// tree and wrap the diff in `try`. Comment-only lines are blank after `stripJsComments`. Any other
+// statement (an early `return`, a reset of the wrapper) fails to match.
+const REIFY_LINKED_BUILD_CALL = new RegExp(
+  String.raw`\n {4}if \(linked\) \{\n\n*` +
+    String.raw`(?: {6}log\.warn\('reify', 'The "linked" install strategy is EXPERIMENTAL and may contain bugs\.'\)\n)?` +
+    String.raw` {6}this\.idealTree = await this\.createIsolatedTree\(\)\n` +
+    String.raw`(?: {6}isolatedTree = this\.idealTree\n)?` +
+    String.raw` {6}if \(this\.actualTree\) \{\n` +
+    String.raw` {8}this\.#linkedActualForDiff = this\.#buildLinkedActualForDiff\(\n` +
+    String.raw` {10}this\.idealTree, this\.actualTree\n {8}\)\n {6}\}\n\n*` +
+    String.raw`(?: {6}this\.#linkedIdealForAudit = oldTree\n)?` +
+    String.raw` {4}\}\n(?: {4}try \{\n {6}| {4})await this\[_diffTrees\]\(\)\n` +
+    String.raw` {4,6}await this(?:\.#reifyPackages|\[_reifyPackages\])\(\)\n`,
+  'g',
+);
+
+// The wrapper's class field: outside `reify()`, `[_diffTrees]` and `#buildLinkedActualForDiff`,
+// it is the only text naming `#linkedActualForDiff`.
+const REIFY_LINKED_FIELD = '\n  #linkedActualForDiff = null\n';
+
+function outsideKeepsLinkedLifecycle(outside) {
+  const at = outside.indexOf(REIFY_LINKED_FIELD);
+  if (at === -1 || outside.indexOf(REIFY_LINKED_FIELD, at + 1) !== -1) {
+    return false;
+  }
+  const rest = outside.slice(0, at) + outside.slice(at + REIFY_LINKED_FIELD.length - 1);
+  return !/#linkedActualForDiff\b/.test(rest);
+}
+
+// `#reifyPackages` as npm 11 and later (private) and npm 10.9 (a symbol method) declare it.
+const REIFY_PACKAGES_HEADERS = [
+  '\n  async #reifyPackages () {\n',
+  '\n  async [_reifyPackages] () {\n',
+];
+const REIFY_BUNDLES_RELOAD_HEADER = '\n  [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {\n';
+const REIFY_SHRINKWRAPS_RELOAD_HEADER = '\n  [_loadShrinkwrapsAndUpdateTrees] () {\n';
+
+// Whether `at` falls inside `span`, its header included.
+function withinSpan(span, at) {
+  return span !== null && at > span.start && at < span.end;
+}
+
+// Blanks every `const _<name> = Symbol('<name>')` (or `Symbol.for`) declaration in `code`,
+// keeping offsets, then checks that the string `'<name>'` appears nowhere else (so no
+// `this[Symbol.for('<name>')]()` reaches the method around the audit) and that each use of the
+// identifier (`_<name>`, or `#<name>` when `private`) passes `allowed(at)`. Returns the number
+// of declarations, or -1 when a use is not allowed.
+function auditReifySymbolUses(code, name, allowed, { private: isPrivate = false } = {}) {
+  let declarations = 0;
+  const blanked = code.replace(
+    new RegExp(String.raw`\nconst _${name} = Symbol(?:\.for)?\((['"])${name}\1\)\n`, 'g'),
+    (decl) => {
+      declarations += 1;
+      return decl.replace(/[^\n]/g, ' ');
+    },
+  );
+  if (new RegExp(String.raw`(['"\x60])${name}\1`).test(blanked)) {
+    return -1;
+  }
+  const uses = isPrivate
+    ? new RegExp(String.raw`#${name}\b|\b_${name}\b`, 'g')
+    : new RegExp(String.raw`\b_${name}\b`, 'g');
+  for (const m of blanked.matchAll(uses)) {
+    if (!allowed(m.index)) {
+      return -1;
+    }
+  }
+  return declarations;
+}
+
+// `[_diffTrees]` must run only while the `#linkedActualForDiff` wrapper is set, so the whole call
+// graph that reaches it in `reify.js` is closed:
+//   - `_diffTrees`: its symbol, its header, the one call in `reify()` (checked by
+//     `reifyBodyReadsOnlyRoot`), and a plain `this[_diffTrees]()` in a reload;
+//   - `_loadBundlesAndUpdateTrees` and `_loadShrinkwrapsAndUpdateTrees` (npm 12 has no shrinkwrap
+//     reload): their symbol, their own method (header and recursive calls), and one entry of the
+//     `steps` list in `#reifyPackages`;
+//   - `#reifyPackages` (`[_reifyPackages]` on npm 10.9): its symbol, its header, and the one call
+//     in `reify()`, which `REIFY_LINKED_BUILD_CALL` pins before the wrapper reset.
+// No other method, at any call depth, names one of these, so none can diff after the reset.
+function diffTreesCallersAudited(code, { reify, diffTrees, builder }) {
+  const packagesHeaders = REIFY_PACKAGES_HEADERS.filter((h) => code.includes(h));
+  if (packagesHeaders.length !== 1) {
+    return false;
+  }
+  const packagesHeader = packagesHeaders[0];
+  const packages = reifyMethodSpan(code, packagesHeader);
+  const bundles = reifyMethodSpan(code, REIFY_BUNDLES_RELOAD_HEADER);
+  const hasShrinkwraps = /loadShrinkwrapsAndUpdateTrees/.test(code);
+  const shrinkwraps = hasShrinkwraps
+    ? reifyMethodSpan(code, REIFY_SHRINKWRAPS_RELOAD_HEADER)
+    : null;
+  if (!packages || !bundles || (hasShrinkwraps && !shrinkwraps)) {
+    return false;
+  }
+  const spans = [reify, diffTrees, builder, packages, bundles, shrinkwraps]
+    .filter(Boolean)
+    .sort((a, b) => a.start - b.start);
+  for (let k = 1; k < spans.length; k += 1) {
+    if (spans[k - 1].end > spans[k].start) {
+      return false;
+    }
+  }
+  const reloads = [bundles, shrinkwraps];
+  const diffUses = auditReifySymbolUses(
+    code,
+    'diffTrees',
+    (at) =>
+      at === diffTrees.start + '\n  ['.length ||
+      withinSpan(reify, at) ||
+      (code.slice(at - 'this['.length, at + '_diffTrees]()'.length) === 'this[_diffTrees]()' &&
+        reloads.some((span) => withinSpan(span, at))),
+  );
+  // A reload is a `steps` entry of `#reifyPackages`, which awaits each step in turn.
+  const reloadAllowed = (span, name) => (at) =>
+    withinSpan(span, at) ||
+    (withinSpan(packages, at) &&
+      code.slice(at - '\n        '.length, at + name.length + ',\n'.length) ===
+        `\n        ${name},\n`);
+  const bundleUses = auditReifySymbolUses(
+    code,
+    'loadBundlesAndUpdateTrees',
+    reloadAllowed(bundles, '_loadBundlesAndUpdateTrees'),
+  );
+  const shrinkwrapUses = auditReifySymbolUses(
+    code,
+    'loadShrinkwrapsAndUpdateTrees',
+    reloadAllowed(shrinkwraps, '_loadShrinkwrapsAndUpdateTrees'),
+  );
+  const packagesNameAt = packages.start + packagesHeader.indexOf('ifyPackages') - '_re'.length;
+  const packagesUses = auditReifySymbolUses(
+    code,
+    'reifyPackages',
+    (at) => at === packagesNameAt || withinSpan(reify, at),
+    { private: true },
+  );
+  const reifyCalls = [...reify.body.matchAll(/#reifyPackages\b|\b_reifyPackages\b/g)].length;
+  return (
+    diffUses === 1 &&
+    bundleUses === 1 &&
+    shrinkwrapUses === (hasShrinkwraps ? 1 : 0) &&
+    packagesUses === (packagesHeader.includes('[_reifyPackages]') ? 1 : 0) &&
+    reifyCalls === 1
+  );
+}
+
+// npm's `[_diffTrees]` definition of `includeRootDeps`: false unless `--workspaces=false` or a
+// workspace filter with `--include-workspace-root`.
+const DIFF_TREES_INCLUDE_ROOT_DEPS = [
+  '',
+  '    const includeWorkspaces = this.options.workspacesEnabled',
+  '    const includeRootDeps = !includeWorkspaces',
+  '      || this.options.includeWorkspaceRoot && this.options.workspaces.length > 0',
+  '',
+].join('\n');
+
+function reifyBodyReadsOnlyRoot(body) {
+  if (!REIFY_LINKED_DEFINITION.test(body)) {
+    return false;
+  }
+  const assign = '\n    this.actualTree = this.idealTree\n';
+  const at = body.indexOf(assign);
+  if (at === -1 || body.indexOf(assign, at + 1) !== -1) {
+    return false;
+  }
+  let before = body.slice(0, at);
+  const after = body.slice(at + assign.length);
+
+  // The wrapper must replace `actualTree` for every linked install, directly before the diff and
+  // `#reifyPackages`, and be cleared only after both. The build and the reset are the only uses.
+  const builds = [...before.matchAll(REIFY_LINKED_BUILD_CALL)];
+  const diffCalls = [...body.matchAll(/\b_diffTrees\b/g)];
+  if (builds.length !== 1 || diffCalls.length !== 1) {
+    return false;
+  }
+  const buildEnd = builds[0].index + builds[0][0].length;
+  if (diffCalls[0].index < builds[0].index || diffCalls[0].index >= buildEnd) {
+    return false;
+  }
+  const resets = [...body.matchAll(/\n {4,6}this\.#linkedActualForDiff = null\n/g)];
+  const uses = [...body.matchAll(/#linkedActualForDiff\b/g)];
+  if (resets.length !== 1 || resets[0].index < buildEnd - 1 || uses.length !== 2) {
+    return false;
+  }
+  before = before.slice(0, builds[0].index) + before.slice(buildEnd);
+
+  const reconcile = reifyStatementBlock(
+    before,
+    /\n {4}if \(this\.diff && this\.diff\.filterSet\.size && !linked\) \{\n/,
+  );
+  if (reconcile) {
+    let block = reconcile.block;
+    block = dropAll(block, /\bthis\.actualTree\.inventory\.get\(loc\)/g).rest;
+    block = dropAll(block, /\bthis\.actualTree\.inventory\.entries\(\)/g).rest;
+    if (/\bactualTree\b/.test(block)) {
+      return false;
+    }
+    before = before.slice(0, reconcile.start) + before.slice(reconcile.end);
+  }
+  if (/\bactualTree\b/.test(before)) {
+    return false;
+  }
+
+  let rest = after;
+  rest = dropAll(rest, /\bthis\.actualTree\.meta\.save\(\)/g).rest;
+  rest = dropAll(rest, /\bthis\.actualTree\.target\b/g).rest;
+  rest = dropAll(rest, /\btreeCheck\(this\.actualTree\)/g).rest;
+  return !/\bactualTree\b/.test(rest);
+}
+
+function diffTreesReadsOnlyRoot(body) {
+  // Every use of the wrapper is one of the audited reads below; an assignment rejects.
+  const wrapperUses = [...body.matchAll(/#linkedActualForDiff\b/g)].length;
+  let rest = body;
+  const global = reifyStatementBlock(
+    rest,
+    /\n {4}if \(this\.options\.global && this\.explicitRequests\.size\) \{\n/,
+    '\n    } else {\n',
+  );
+  if (global) {
+    let block = global.block;
+    block = dropAll(block, /\bconst actualTree = this\.actualTree\.target\n/g).rest;
+    block = dropAll(block, /\bactualTree\.children\.get\(name\)/g).rest;
+    if (/\bactualTree\b/.test(block)) {
+      return false;
+    }
+    rest = rest.slice(0, global.start) + rest.slice(global.end);
+  }
+  const fallback = dropAll(rest, /\bactual: this\.#linkedActualForDiff \|\| this\.actualTree,/g);
+  if (fallback.count !== 1) {
+    return false;
+  }
+  const guard = dropAll(
+    fallback.rest,
+    /\bif \(!this\.#linkedActualForDiff\) \{\n\s*const actual = this\.actualTree\.children\.get\(ws\)\n/g,
+  );
+  const trees = dropAll(
+    guard.rest,
+    /\bconst trees = this\.#linkedActualForDiff \? \[this\.idealTree\] : \[this\.idealTree, this\.actualTree\]\n/g,
+  );
+  if (wrapperUses !== fallback.count + guard.count + trees.count) {
+    return false;
+  }
+  rest = trees.rest;
+  // npm 10.9 reads the actual root's edges whenever `includeRootDeps`, which is false for an
+  // install without `--workspaces=false` or a workspace filter.
+  if (body.includes(DIFF_TREES_INCLUDE_ROOT_DEPS)) {
+    rest = dropAll(
+      rest,
+      /\n {6}if \(includeRootDeps\) \{\n\s*for \(const tree of \[this\.idealTree, this\.actualTree\]\) \{\n/g,
+    ).rest;
+  }
+  return !/\bactualTree\b/.test(rest) && !/#linkedActualForDiff\b/.test(rest);
+}
+
+function builderReadsOnlyRoot(body) {
+  // The builder must always hand back the wrapper it built: a falsy result would expose the
+  // root-only `actualTree` to `Diff.calculate`.
+  if (
+    /#linkedActualForDiff\b/.test(body) ||
+    [...body.matchAll(/\breturn\b/g)].length !== 1 ||
+    !body.endsWith('\n    return wrapper')
+  ) {
+    return false;
+  }
+  for (const m of body.matchAll(/\bwrapper\s*=(?!=)/g)) {
+    const value = body.slice(m.index + m[0].length);
+    if (!/^ new Isolated(?:Link|Node)\(actualTree\)\n/.test(value)) {
+      return false;
+    }
+  }
+  if (
+    !body.includes('const combined = new Map()') ||
+    !body.includes('for (const child of idealTree.children.values())') ||
+    !body.includes('wrapper.children = combined') ||
+    !body.includes('wrapper.fsChildren = new Set()')
+  ) {
+    return false;
+  }
+  // Remove each use the root-only tree satisfies. Any other use of `actualTree` (a destructure,
+  // a call, `?.`, `[...]`, a deeper property such as `actualTree.inventory.values()`) rejects.
+  const rest = body
+    .replace(/\bactualTree\.children\.get\.bind\(actualTree\.children\)/g, '')
+    .replace(/\bnew Isolated(?:Link|Node)\(actualTree\)/g, '')
+    .replace(
+      /\bactualTree\.(?:isLink|binPaths|edgesOut|integrity|inventory)\b(?!\s*(?:\??\.|\[|\())/g,
+      '',
+    );
+  return rest !== body && !/\bactualTree\b/.test(rest);
+}
+
+// Whether an `Arborist.prototype.reify(options)` call is an unfiltered local `linked` install
+// whose `loadActual()` tree children will be discarded by `#buildLinkedActualForDiff`.
+function canSkipLinkedLoadActual(arb, options = {}) {
+  if (!arb || typeof arb !== 'object') {
+    return false;
+  }
+  const base = arb.options && typeof arb.options === 'object' ? arb.options : {};
+  const call = options && typeof options === 'object' ? options : {};
+  if (base.global || call.global) {
+    return false;
+  }
+  const strategy = call.installStrategy || base.installStrategy;
+  if (strategy !== 'linked') {
+    return false;
+  }
+  if (base.packageLockOnly || call.packageLockOnly) {
+    return false;
+  }
+  if (
+    base.workspacesEnabled === false ||
+    call.workspacesEnabled === false ||
+    (Array.isArray(base.workspaces) && base.workspaces.length > 0) ||
+    (Array.isArray(call.workspaces) && call.workspaces.length > 0)
+  ) {
+    return false;
+  }
+  if (arb.actualTree) {
+    return false;
+  }
+  return typeof arb.path === 'string' && arb.path.length > 0;
+}
+
+function isPlainJsonObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// A `resolved` that is already a normalized relative path: `/`-separated segments that are not
+// empty, `.` or `..` and hold no `\` or `:`. Arborist's `relpath(root, resolve(root, resolved))`
+// returns such a string unchanged on POSIX and Windows.
+const CANONICAL_RELATIVE_LOCATION =
+  /^(?!\.\.?(?:\/|$))[^/\\:]+(?:\/(?!\.\.?(?:\/|$))[^/\\:]+)*$/;
+
+// The dependency maps Arborist's `Node` turns into `Edge`s.
+const LOCKFILE_EDGE_FIELDS = [
+  'dependencies',
+  'optionalDependencies',
+  'peerDependencies',
+  'devDependencies',
+];
+
+// `Object.prototype` member names. npm reads lockfile maps with plain lookups (`accepts[name]`,
+// `meta.optional`), so such a key either resolves to an inherited function or shadows one, and an
+// own `toString` or `valueOf` makes the object throw wherever npm turns it into a string.
+const OBJECT_PROTOTYPE_KEYS = new Set(Object.getOwnPropertyNames(Object.prototype));
+
+function isStringArray(value) {
+  if (!Array.isArray(value)) {
+    return false;
+  }
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A plain object of string values, none keyed by an `Object.prototype` member name.
+function isStringMap(value) {
+  if (!isPlainJsonObject(value)) {
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (OBJECT_PROTOTYPE_KEYS.has(key) || typeof value[key] !== 'string') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether `value` (a parsed JSON value) has no `Object.prototype` member name as an object key
+// anywhere inside it. Used for manifest metadata fields that npm copies verbatim without reading.
+function hasNoProtoKeys(value) {
+  if (value === null || typeof value !== 'object') {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (!hasNoProtoKeys(item)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  for (const key of Object.keys(value)) {
+    if (OBJECT_PROTOTYPE_KEYS.has(key) || !hasNoProtoKeys(value[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `license` and `funding` as `metaFieldFromPkg` copies them from a manifest: a string, an object
+// (such as `{ type, url }`, possibly with extra manifest fields), or a list of either.
+function isStringOrSafeObjectList(value) {
+  if (typeof value === 'string' || (isPlainJsonObject(value) && hasNoProtoKeys(value))) {
+    return true;
+  }
+  if (!Array.isArray(value)) {
+    return false;
+  }
+  for (const item of value) {
+    if (typeof item !== 'string' && !(isPlainJsonObject(item) && hasNoProtoKeys(item))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `{ [peer]: { optional?: boolean, ... } }`: npm copies `peerDependenciesMeta` verbatim from
+// manifests (preserving extra fields such as `reason`), and Arborist only reads `meta.optional`.
+function isPeerDependenciesMeta(value) {
+  if (!isPlainJsonObject(value)) {
+    return false;
+  }
+  for (const name of Object.keys(value)) {
+    const meta = value[name];
+    if (OBJECT_PROTOTYPE_KEYS.has(name) || !isPlainJsonObject(meta)) {
+      return false;
+    }
+    if (meta.optional !== undefined && typeof meta.optional !== 'boolean') {
+      return false;
+    }
+    if (!hasNoProtoKeys(meta)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A workspace pattern list, or `{ packages, ... }` (`@npmcli/map-workspaces` reads `packages` and
+// throws on an object without a `packages` array; extra manifest fields are preserved verbatim).
+function isWorkspaces(value) {
+  if (isStringArray(value)) {
+    return true;
+  }
+  if (!isPlainJsonObject(value) || !isStringArray(value.packages)) {
+    return false;
+  }
+  return hasNoProtoKeys(value);
+}
+
+// npm 12's `patched` record: `{ path, integrity }`.
+function isPatchRecord(value) {
+  if (!isPlainJsonObject(value)) {
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if ((key !== 'path' && key !== 'integrity') || typeof value[key] !== 'string') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The manifest fields npm 12's extension provenance lists the changed names of.
+const EXTENSION_PROVENANCE_FIELDS = new Set([
+  'dependencies',
+  'optionalDependencies',
+  'peerDependencies',
+  'peerDependenciesMeta',
+]);
+
+// npm 12's `packageExtensionsApplied` (`idKey` `selector`) or `npmExtensionApplied`
+// (`extensionPoint`): `{ [idKey]: string, [field]?: string[] }`.
+function isExtensionProvenance(value, idKey) {
+  if (!isPlainJsonObject(value)) {
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (key === idKey) {
+      if (typeof value[key] !== 'string') {
+        return false;
+      }
+    } else if (!EXTENSION_PROVENANCE_FIELDS.has(key) || !isStringArray(value[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether a non-link Hidden Lockfile entry has only the keys and value shapes that
+// `Shrinkwrap.metaFromNode` writes in npm 10.9 to 12.2: the `pkgMetaKeys` it copies from the
+// manifest (`metaFieldFromPkg` drops falsy values and empty objects and turns a license object
+// into its `type`), its `nodeMetaKeys` (`hasShrinkwrap` before npm 12, `patched` and the extension
+// provenance from npm 12), `name`, `devDependencies`, `resolved` and the dependency flags, plus the
+// hashes npm 12 records on the root entry (`isRoot`). Anything else may make npm's loader throw
+// (`new Node`, `Edge`, `consistentResolve` and `Shrinkwrap.add` turn values into strings, and
+// `Edge` throws on a non-string spec or `acceptDependencies[name]`), so the caller falls back.
+function hiddenLockfileEntryLoadsCleanly(meta, isRoot = false) {
+  for (const key of Object.keys(meta)) {
+    const value = meta[key];
+    switch (key) {
+      case 'name':
+      case 'version':
+      case 'resolved':
+      case 'integrity':
+      case 'deprecated':
+        if (typeof value !== 'string') {
+          return false;
+        }
+        break;
+      case 'dev':
+      case 'optional':
+      case 'peer':
+      case 'devOptional':
+      case 'extraneous':
+      case 'inBundle':
+      case 'hasInstallScript':
+      case 'hasShrinkwrap':
+        if (typeof value !== 'boolean') {
+          return false;
+        }
+        break;
+      case 'dependencies':
+      case 'optionalDependencies':
+      case 'peerDependencies':
+      case 'devDependencies':
+      case 'acceptDependencies':
+      case 'bin':
+        if (!isStringMap(value)) {
+          return false;
+        }
+        break;
+      case 'engines':
+        if (typeof value !== 'string' && !isStringMap(value) && !isStringArray(value)) {
+          return false;
+        }
+        break;
+      case 'os':
+      case 'cpu':
+      case 'libc':
+        if (typeof value !== 'string' && !isStringArray(value)) {
+          return false;
+        }
+        break;
+      case 'bundleDependencies':
+        if (!isStringArray(value)) {
+          return false;
+        }
+        break;
+      case 'license':
+      case 'funding':
+        if (!isStringOrSafeObjectList(value)) {
+          return false;
+        }
+        break;
+      case 'peerDependenciesMeta':
+        if (!isPeerDependenciesMeta(value)) {
+          return false;
+        }
+        break;
+      case 'workspaces':
+        if (!isWorkspaces(value)) {
+          return false;
+        }
+        break;
+      case 'patched':
+        if (!isPatchRecord(value)) {
+          return false;
+        }
+        break;
+      case 'packageExtensionsApplied':
+        if (!isExtensionProvenance(value, 'selector')) {
+          return false;
+        }
+        break;
+      case 'npmExtensionApplied':
+        if (!isExtensionProvenance(value, 'extensionPoint')) {
+          return false;
+        }
+        break;
+      case 'packageExtensionsHash':
+      case 'npmExtensionHash':
+        if (!isRoot || typeof value !== 'string') {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  // `Edge` reads `acceptDependencies[name]` for every edge (`|| {}`, so `Object.prototype` names
+  // too) and throws unless it is a string or missing.
+  const accepts = meta.acceptDependencies || {};
+  for (const field of LOCKFILE_EDGE_FIELDS) {
+    const deps = meta[field];
+    if (deps === undefined) {
+      continue;
+    }
+    for (const name of Object.keys(deps)) {
+      const accept = accepts[name];
+      if (accept !== undefined && typeof accept !== 'string') {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Whether a link entry has only what `metaFromNode` writes for a link (`link: true` and a string
+// `resolved`), and at most the dependency flags older npm wrote on links.
+function hiddenLockfileLinkLoadsCleanly(meta) {
+  if (typeof meta.resolved !== 'string') {
+    return false;
+  }
+  for (const key of Object.keys(meta)) {
+    switch (key) {
+      case 'link':
+        if (meta.link !== true) {
+          return false;
+        }
+        break;
+      case 'resolved':
+        break;
+      case 'dev':
+      case 'optional':
+      case 'peer':
+      case 'devOptional':
+      case 'extraneous':
+      case 'inBundle':
+        if (typeof meta[key] !== 'boolean') {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+// Whether the top level of a Hidden Lockfile has only the keys npm 10.9 to 12.2 write there:
+// `name` and `version` carried over from `package-lock.json`, `lockfileVersion` 2 or 3 (npm 12
+// pins Hidden Lockfiles to 3 and throws `ELOCKFILEVERSION` above 4), `requires` and `packages`.
+// npm deletes `dependencies` from every Hidden Lockfile it writes.
+function hiddenLockfileTopLevelLoadsCleanly(data) {
+  if (data.lockfileVersion !== 2 && data.lockfileVersion !== 3) {
+    return false;
+  }
+  if (!isPlainJsonObject(data.packages)) {
+    return false;
+  }
+  for (const key of Object.keys(data)) {
+    switch (key) {
+      case 'name':
+      case 'version':
+        if (typeof data[key] !== 'string') {
+          return false;
+        }
+        break;
+      case 'requires':
+        if (typeof data.requires !== 'boolean') {
+          return false;
+        }
+        break;
+      case 'lockfileVersion':
+      case 'packages':
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+// Whether npm 10.9 to 12.2's `loadActual()` reads the Hidden Lockfile text `text` of the project
+// at `rootPath` without throwing, so the root-only loader may skip reading it. `''` is a missing
+// or empty file, which `Shrinkwrap.load` ignores. Anything else must have the schema npm writes
+// (`hiddenLockfileTopLevelLoadsCleanly`, `hiddenLockfileEntryLoadsCleanly` for the root entry and
+// every non-link entry, `hiddenLockfileLinkLoadsCleanly` for links), and every link must resolve
+// to a non-link entry or the root, as `#resolveLinks` requires (a missing target throws
+// `EMISSINGTARGET`, a link to a link a `TypeError`). On `false` npm's own loader runs: it throws
+// when the file is fresh and ignores it when it is stale.
+function hiddenLockfileLoadsCleanly(text, rootPath, path) {
+  if (text === '') {
+    return true;
+  }
+  let data;
+  try {
+    data = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+  } catch {
+    return false;
+  }
+  if (!isPlainJsonObject(data) || !hiddenLockfileTopLevelLoadsCleanly(data)) {
+    return false;
+  }
+  const packages = data.packages;
+  const nodes = new Set(['']);
+  const links = [];
+  for (const location of Object.keys(packages)) {
+    const meta = packages[location];
+    if (!isPlainJsonObject(meta)) {
+      return false;
+    }
+    if (!location) {
+      if (!hiddenLockfileEntryLoadsCleanly(meta, true)) {
+        return false;
+      }
+    } else if (meta.link !== undefined) {
+      if (!hiddenLockfileLinkLoadsCleanly(meta)) {
+        return false;
+      }
+      links.push(meta.resolved);
+    } else {
+      if (!hiddenLockfileEntryLoadsCleanly(meta)) {
+        return false;
+      }
+      nodes.add(location);
+    }
+  }
+  for (const resolved of links) {
+    const target = CANONICAL_RELATIVE_LOCATION.test(resolved)
+      ? resolved
+      : path.relative(rootPath, path.resolve(rootPath, resolved)).replace(/\\/g, '/');
+    if (!nodes.has(target)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Reads the Hidden Lockfile of `rootPath` for `hiddenLockfileLoadsCleanly`: `''` when it is
+// missing, `null` when it can't be read.
+function readHiddenLockfile(fs, path, rootPath) {
+  return fs.promises
+    .readFile(path.join(rootPath, 'node_modules', '.package-lock.json'), 'utf8')
+    .catch((err) => (err && err.code === 'ENOENT' ? '' : null));
+}
+
+// Loads only the root `Node` of `arb.path` (without walking `node_modules`) for unfiltered
+// `install-strategy=linked` `reify()`, where Arborist immediately rebuilds the diff actual tree
+// from `idealTree` + disk and overwrites `arb.actualTree`. Returns `null` when `arb.path` is a
+// symlink, a required Arborist internal isn't available, or the Hidden Lockfile could make npm's
+// loader throw, so the caller falls back to npm's full `loadActual()`.
+async function loadRootOnlyActualTree(arb, { fs, path, arboristLib, cache }) {
+  if (!cache.loaded) {
+    cache.loaded = true;
+    try {
+      cache.Node = require(path.join(arboristLib, 'node.js'));
+      cache.realpath = require(path.join(arboristLib, 'realpath.js'));
+      // Read the root `package.json` with the module `load-actual.js` itself requires, resolved
+      // from its directory: npm 10.9 uses `read-package-json-fast`, npm 11 and 12 use
+      // `@npmcli/package-json`, and npm 10.9 ships both.
+      const loaderDir = path.join(arboristLib, 'arborist');
+      const loaderSource = fs.readFileSync(path.join(loaderDir, 'load-actual.js'), 'utf8');
+      if (/\brequire\('@npmcli\/package-json'\)/.test(loaderSource)) {
+        const PackageJson = require(
+          require.resolve('@npmcli/package-json', { paths: [loaderDir] }),
+        );
+        if (PackageJson && typeof PackageJson.normalize === 'function') {
+          cache.readPkg = async (dir) => {
+            try {
+              return (await PackageJson.normalize(dir)).content;
+            } catch (err) {
+              // As `load-actual.js` does with `@npmcli/package-json`.
+              if (err && err.code === 'EJSONPARSE') {
+                err.path = path.join(dir, 'package.json');
+              }
+              throw err;
+            }
+          };
+        }
+      } else if (/\brequire\('read-package-json-fast'\)/.test(loaderSource)) {
+        const rpj = require(require.resolve('read-package-json-fast', { paths: [loaderDir] }));
+        if (typeof rpj === 'function') {
+          cache.readPkg = (dir) => rpj(path.join(dir, 'package.json'));
+        }
+      }
+    } catch (err) {
+      debugLog(`linked loadActual skip unavailable: ${err && err.message}`);
+      cache.Node = null;
+      cache.realpath = null;
+      cache.readPkg = null;
+    }
+  }
+  if (
+    typeof cache.Node !== 'function' ||
+    typeof cache.realpath !== 'function' ||
+    typeof cache.readPkg !== 'function'
+  ) {
+    return null;
+  }
+  const rpcache = arb[Symbol.for('realpathCache')] || new Map();
+  const stcache = arb[Symbol.for('statCache')] || new Map();
+  const real = await cache.realpath(arb.path, rpcache, stcache);
+  if (path.normalize(arb.path) !== real) {
+    return null;
+  }
+  const params = {
+    installLinks: arb.installLinks,
+    legacyPeerDeps: arb.legacyPeerDeps,
+    path: arb.path,
+    realpath: real,
+    loadOverrides: true,
+  };
+  const [pkg, hiddenLockfile] = await Promise.all([
+    cache.readPkg(real).then(
+      (content) => ({ content }),
+      (error) => ({ failed: true, error }),
+    ),
+    readHiddenLockfile(fs, path, arb.path),
+  ]);
+  if (pkg.failed) {
+    params.error = pkg.error;
+  } else {
+    params.pkg = pkg.content;
+  }
+  const root = new cache.Node(params);
+  // npm checks overrides before it reads the Hidden Lockfile, so `EOVERRIDE` wins.
+  root.assertRootOverrides();
+  if (hiddenLockfile === null || !hiddenLockfileLoadsCleanly(hiddenLockfile, arb.path, path)) {
+    debugLog('linked loadActual skip fell back: Hidden Lockfile needs npm loader');
+    return null;
+  }
+  arb.actualTree = root;
+  return root;
+}
+
 // Extract Hook: wraps npm's bundled `pacote.extract` so registry tarballs with a SHA-512 integrity
 // are served from the Package Store (or bridged from `_cacache`) by `npm-reflink worker`. On a
 // miss, npm extracts the package itself and the worker ingests it before the promise resolves, so
@@ -7446,6 +8517,10 @@ function installExtractHook(
   // positional args, `npm update`, etc.) that retains existing hardlinked packages isolates their
   // Store-backed files before Arborist runs project lifecycle scripts or returns under
   // `NPM_REFLINK_HARDLINKS=0`.
+  // Also wraps `Arborist.prototype.loadActual` so unfiltered `install-strategy=linked` `reify()`
+  // loads only the root node instead of parsing the entire Hidden Lockfile and scanning every
+  // `.store` entry into an `actualTree` whose children `#buildLinkedActualForDiff` immediately
+  // discards.
   (function patchArboristReify() {
     let Arborist;
     try {
@@ -7458,6 +8533,72 @@ function installExtractHook(
     if (typeof originalReify !== 'function' || originalReify.npmReflinkReifyHook) {
       return;
     }
+    const originalLoadActual = proto && proto.loadActual;
+    const linkedReifyPending = new WeakSet();
+    const linkedActualPromises = new WeakMap();
+    const rootLoaderCache = { loaded: false, Node: null, realpath: null, readPkg: null };
+    let linkedSkipSupport = null;
+
+    if (typeof originalLoadActual === 'function' && !originalLoadActual.npmReflinkLoadActualHook) {
+      const wrappedLoadActual = function npmReflinkLoadActual(loadOpts = {}) {
+        if (this.actualTree) {
+          return Promise.resolve(this.actualTree);
+        }
+        const inflight = linkedActualPromises.get(this);
+        if (inflight) {
+          return inflight;
+        }
+        if (
+          !linkedReifyPending.has(this) ||
+          (loadOpts &&
+            (loadOpts.root ||
+              loadOpts.global ||
+              loadOpts.forceActual ||
+              loadOpts.filter ||
+              loadOpts.transplantFilter))
+        ) {
+          return originalLoadActual.call(this, loadOpts);
+        }
+        linkedReifyPending.delete(this);
+        const promise = (async () => {
+          let root = null;
+          let overrideErr = null;
+          try {
+            root = await loadRootOnlyActualTree(this, {
+              fs,
+              path,
+              arboristLib,
+              cache: rootLoaderCache,
+            });
+          } catch (err) {
+            if (err && err.code === 'EOVERRIDE') {
+              overrideErr = err;
+            } else {
+              debugLog(`linked loadActual skip fell back: ${err && err.message}`);
+            }
+          }
+          if (overrideErr) {
+            throw overrideErr;
+          }
+          if (root) {
+            debugLog('linked loadActual skipped: unfiltered linked reify');
+            return root;
+          }
+          return originalLoadActual.call(this, loadOpts);
+        })();
+        linkedActualPromises.set(this, promise);
+        const clearInflight = () => {
+          if (linkedActualPromises.get(this) === promise) {
+            linkedActualPromises.delete(this);
+          }
+        };
+        promise.then(clearInflight, clearInflight);
+        return promise;
+      };
+      wrappedLoadActual.npmReflinkLoadActualHook = true;
+      proto.loadActual = wrappedLoadActual;
+    }
+
     const wrappedReify = async function npmReflinkReify(options = {}) {
       try {
         const opts = { ...this.options, ...options };
@@ -7470,8 +8611,40 @@ function installExtractHook(
         debugLog(`isolate-tree before reify failed: ${err && err.message}`);
       }
       extractedIntegrity.clear();
+      let skippedLinkedActual = false;
+      if (
+        arboristLib &&
+        typeof originalLoadActual === 'function' &&
+        canSkipLinkedLoadActual(this, options)
+      ) {
+        if (linkedSkipSupport === null) {
+          try {
+            const reifySource = fs.readFileSync(
+              path.join(arboristLib, 'arborist', 'reify.js'),
+              'utf8',
+            );
+            linkedSkipSupport = reifyIgnoresLinkedActualChildren(reifySource);
+            if (!linkedSkipSupport) {
+              debugLog('linked loadActual skip unavailable: unsupported reify.js');
+            }
+          } catch (err) {
+            linkedSkipSupport = false;
+            debugLog(`linked loadActual skip unavailable: ${err && err.message}`);
+          }
+        }
+        if (linkedSkipSupport) {
+          linkedReifyPending.add(this);
+          skippedLinkedActual = true;
+        }
+      }
       // npm doesn't wait for bridging: the worker finishes what is still queued after npm exits.
-      return originalReify.call(this, options);
+      try {
+        return await originalReify.call(this, options);
+      } finally {
+        if (skippedLinkedActual) {
+          linkedReifyPending.delete(this);
+        }
+      }
     };
     wrappedReify.npmReflinkReifyHook = true;
     proto.reify = wrappedReify;
@@ -10368,6 +11541,10 @@ module.exports = {
   resultDeprecations,
   patchIsolatedReifierSource,
   GETKEY_TEXTS,
+  reifyIgnoresLinkedActualChildren,
+  canSkipLinkedLoadActual,
+  hiddenLockfileLoadsCleanly,
+  readHiddenLockfile,
   patchNpmDisplaySource,
   PROGRESS_METHOD_TEXTS,
   createInstallProgress,

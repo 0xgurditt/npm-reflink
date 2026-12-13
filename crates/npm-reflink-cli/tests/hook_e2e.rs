@@ -10553,3 +10553,840 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
         );
     }
 }
+
+/// The linked `loadActual` skip accepts only an unfiltered local `install-strategy=linked`
+/// `reify()` on a `reify.js` whose every `actualTree` reference is an audited root-only site, and
+/// falls back when a new consumer appears anywhere in the file.
+#[test]
+fn hook_linked_load_actual_skip_guards_and_feature_check() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const {
+  reifyIgnoresLinkedActualChildren,
+  canSkipLinkedLoadActual,
+} = require(process.argv[1]);
+
+// Mirrors the `actualTree` sites audited in npm 10.9.11, 11.19.1, 11.21.3 and 12.2.3 `reify.js`.
+const baseReify = String.raw`'use strict'
+const _loadTrees = Symbol('loadTrees')
+const _diffTrees = Symbol('diffTrees')
+const _loadBundlesAndUpdateTrees = Symbol.for('loadBundlesAndUpdateTrees')
+const _loadShrinkwrapsAndUpdateTrees = Symbol.for('loadShrinkwrapsAndUpdateTrees')
+const _rollbackCreateSparseTree = Symbol.for('rollbackCreateSparseTree')
+const _saveIdealTree = Symbol.for('saveIdealTree')
+// A line comment naming this.actualTree.children must not reject.
+/* A block comment naming actualTree.inventory.values() must not reject. */
+class Reifier {
+  #linkedActualForDiff = null
+
+  async reify (options = {}) {
+    const linked = !this.options.global &&
+      (options.installStrategy || this.options.installStrategy) === 'linked'
+    await this[_loadTrees](options)
+
+    const oldTree = this.idealTree
+    if (linked) {
+      // swap out the tree with the isolated tree
+      this.idealTree = await this.createIsolatedTree()
+      if (this.actualTree) {
+        this.#linkedActualForDiff = this.#buildLinkedActualForDiff(
+          this.idealTree, this.actualTree
+        )
+      }
+    }
+    try {
+      await this[_diffTrees]()
+      await this.#reifyPackages()
+    } finally {
+      this.#linkedActualForDiff = null
+    }
+    await this[_saveIdealTree](options)
+
+    // Then we move the entire idealTree over to this.actualTree, and
+    // save the hidden lockfile.
+    if (this.diff && this.diff.filterSet.size && !linked) {
+      for (const [loc] of this.idealTree.inventory.entries()) {
+        const actual = this.actualTree.inventory.get(loc)
+        if (actual) {
+          actual.root = this.idealTree
+        }
+      }
+      for (const [loc, actual] of this.actualTree.inventory.entries()) {
+        actual.root = this.idealTree
+      }
+    }
+
+    this.actualTree = this.idealTree
+    this.idealTree = null
+
+    if (!this.options.global && !this.options.dryRun) {
+      await this.actualTree.meta.save()
+      const { path, package: pkg } = this.actualTree.target
+      log.info('run', pkg._id, path)
+    }
+    return treeCheck(this.actualTree)
+  }
+
+  [_loadTrees] (options) {
+    const registry = 'https://registry.npmjs.org/'
+    return this.buildIdealTree({ ...options, registry })
+      .then(() => this.loadActual({ ignoreMissing: true }))
+  }
+
+  async #reifyPackages () {
+    if (this.options.dryRun) {
+      return
+    }
+    const steps = [
+      [_rollbackCreateSparseTree, [
+        _loadShrinkwrapsAndUpdateTrees,
+        _loadBundlesAndUpdateTrees,
+      ]],
+    ]
+    for (const [rollback, actions] of steps) {
+      for (const action of actions) {
+        await this[action]()
+      }
+    }
+  }
+
+  [_loadShrinkwrapsAndUpdateTrees] () {
+    return Promise.resolve()
+      .then(() => this[_diffTrees]())
+      .then(() => this[_loadShrinkwrapsAndUpdateTrees]())
+  }
+
+  [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {
+    if (depth > 0) {
+      this[_diffTrees]()
+    }
+    if (depth < 2) {
+      return this[_loadBundlesAndUpdateTrees](depth + 1, bundlesByDepth)
+    }
+  }
+
+  [_diffTrees] () {
+    const includeWorkspaces = this.options.workspacesEnabled
+    const includeRootDeps = !includeWorkspaces
+      || this.options.includeWorkspaceRoot && this.options.workspaces.length > 0
+
+    const filterNodes = []
+    if (this.options.global && this.explicitRequests.size) {
+      const idealTree = this.idealTree.target
+      const actualTree = this.actualTree.target
+      for (const { name } of this.explicitRequests) {
+        const actual = actualTree.children.get(name)
+        if (actual) {
+          filterNodes.push(actual)
+        }
+      }
+    } else {
+      if (includeWorkspaces) {
+        for (const ws of this.options.workspaces) {
+          // Those nodes have root===actualTree, not root===linkedActualForDiff.
+          if (!this.#linkedActualForDiff) {
+            const actual = this.actualTree.children.get(ws)
+            if (actual) {
+              filterNodes.push(actual)
+            }
+          }
+        }
+      }
+      if (includeRootDeps) {
+        // Skip the actual tree under the linked diff wrapper.
+        const trees = this.#linkedActualForDiff ? [this.idealTree] : [this.idealTree, this.actualTree]
+        for (const tree of trees) {
+          for (const { type, to } of tree.edgesOut.values()) {
+            if (type !== 'workspace' && to) {
+              filterNodes.push(to)
+            }
+          }
+        }
+      }
+    }
+
+    this.diff = Diff.calculate({
+      filterNodes,
+      actual: this.#linkedActualForDiff || this.actualTree,
+      ideal: this.idealTree,
+    })
+  }
+
+  #storeKey (node) {
+    const storeRe = /^(.*\/\.store\/.+?)\/node_modules\//
+    return node.location.replace(/\\/g, '/').match(storeRe)
+  }
+
+  #buildLinkedActualForDiff (idealTree, actualTree) {
+    const combined = new Map()
+    for (const child of idealTree.children.values()) {
+      combined.set(child.path, child)
+    }
+    const origGet = actualTree.children.get.bind(actualTree.children)
+    combined.get = (k) => origGet(k)
+    let wrapper
+    /* istanbul ignore next - untested! */
+    if (actualTree.isLink) {
+      wrapper = new IsolatedLink(actualTree)
+    } else {
+      wrapper = new IsolatedNode(actualTree)
+    }
+    wrapper.binPaths = actualTree.binPaths
+    wrapper.children = combined
+    wrapper.edgesOut = actualTree.edgesOut
+    // The actualTree.fsChildren comment must not reject.
+    wrapper.fsChildren = new Set()
+    wrapper.integrity = actualTree.integrity
+    wrapper.inventory = actualTree.inventory
+    return wrapper
+  }
+
+  async [_saveIdealTree] (options) {
+    return options
+  }
+}
+`;
+
+const loadTreesCall = '    await this[_loadTrees](options)\n';
+const assignIdeal = '    this.actualTree = this.idealTree\n';
+const diffTreesHeader = '  [_diffTrees] () {\n';
+const loadTreesHeader = '  [_loadTrees] (options) {\n';
+const reset = 'this.#linkedActualForDiff = null';
+const saveIdealTreeHeader = '  async [_saveIdealTree] (options) {\n';
+// Adds `#helper` running `call`, invoked from `[_saveIdealTree]` after the wrapper reset.
+function viaSaveIdealTreeHelper(source, call) {
+  const helper = edit(source, diffTreesHeader, `  async #helper () {\n    await ${call}\n  }\n\n${diffTreesHeader}`);
+  return edit(helper, saveIdealTreeHeader, `${saveIdealTreeHeader}    await this.#helper()\n`);
+}
+// Changes to the wrapper's lifecycle that leave the root-only `actualTree` visible to a diff, or
+// that the audit doesn't know: reject on the fixture and on the active npm's `reify.js`.
+function lifecycleMutations(source) {
+  return [
+    // Pullfrog's case: the wrapper cleared as `[_diffTrees]` starts.
+    edit(source, diffTreesHeader, `${diffTreesHeader}    ${reset}\n`),
+    // Cleared or diffed from another method.
+    edit(source, loadTreesHeader, `${loadTreesHeader}    ${reset}\n`),
+    edit(source, diffTreesHeader, `  #dropWrapper () {\n    ${reset}\n  }\n\n${diffTreesHeader}`),
+    edit(source, loadTreesHeader, `${loadTreesHeader}    this[_diffTrees]()\n`),
+    // The builder returning something other than the wrapper.
+    edit(
+      source,
+      '    const combined = new Map()\n',
+      '    const combined = new Map()\n    if (!idealTree.children.size) return null\n',
+    ),
+    // An early return in `if (linked)` before the wrapper is built.
+    edit(
+      source,
+      '      if (this.actualTree) {\n',
+      '      if (this.options.dryRun) return\n      if (this.actualTree) {\n',
+    ),
+    // `reify()` declared without npm's space before `(`: an unfamiliar source.
+    edit(source, 'async reify (options = {}) {', 'async reify(options = {}) {'),
+    // Pullfrog's case: a helper from `[_saveIdealTree]` reloading bundles after the reset, so the
+    // reload's diff sees the root-only tree. Any route into `[_diffTrees]` outside the audited
+    // call graph rejects, at any depth.
+    viaSaveIdealTreeHelper(source, 'this[_loadBundlesAndUpdateTrees]()'),
+    viaSaveIdealTreeHelper(source, 'this[_loadShrinkwrapsAndUpdateTrees]()'),
+    viaSaveIdealTreeHelper(source, 'this.#reifyPackages()'),
+    viaSaveIdealTreeHelper(source, 'this[_reifyPackages]()'),
+    edit(source, `${reset}\n`, `${reset}\n    await this.#reifyPackages()\n`),
+    edit(source, `${reset}\n`, `${reset}\n    await this[_reifyPackages]()\n`),
+    // `Symbol.for` reaching a call-graph method without naming its symbol.
+    viaSaveIdealTreeHelper(source, "this[Symbol.for('loadBundlesAndUpdateTrees')]()"),
+    viaSaveIdealTreeHelper(source, 'this[Symbol.for("loadShrinkwrapsAndUpdateTrees")]()'),
+    viaSaveIdealTreeHelper(source, "this[Symbol.for('diffTrees')]()"),
+    viaSaveIdealTreeHelper(source, "this[Symbol.for('reifyPackages')]()"),
+  ];
+}
+// Applies `from` -> `to` to `source`, failing if `from` is missing so a stale case can't pass.
+function edit(source, from, to) {
+  assert.ok(source.includes(from), `missing ${JSON.stringify(from)}`);
+  return source.replace(from, to);
+}
+
+assert.equal(reifyIgnoresLinkedActualChildren(baseReify), true);
+assert.equal(reifyIgnoresLinkedActualChildren(baseReify.replace(/\n/g, '\r\n')), true);
+assert.equal(reifyIgnoresLinkedActualChildren(''), false);
+assert.equal(reifyIgnoresLinkedActualChildren(null), false);
+assert.equal(
+  reifyIgnoresLinkedActualChildren(baseReify.replace('#buildLinkedActualForDiff', '#other')),
+  false,
+);
+
+// Other shapes seen in audited releases still pass: a comment naming `actualTree` after the
+// load, npm 10.9's `linked` definition and its root-deps loop behind `includeRootDeps`.
+const npm109RootDeps = edit(
+  baseReify,
+  '        const trees = this.#linkedActualForDiff ? [this.idealTree] : [this.idealTree, this.actualTree]\n        for (const tree of trees) {\n',
+  '        for (const tree of [this.idealTree, this.actualTree]) {\n',
+);
+// npm 10.9's `[_reifyPackages]` symbol method, called without `try`, and npm 12's call graph
+// without a shrinkwrap reload.
+const npm109ReifyPackages = edit(
+  edit(
+    edit(baseReify, 'async #reifyPackages () {', 'async [_reifyPackages] () {'),
+    "const _saveIdealTree = Symbol.for('saveIdealTree')\n",
+    "const _saveIdealTree = Symbol.for('saveIdealTree')\nconst _reifyPackages = Symbol.for('reifyPackages')\n",
+  ),
+  '    try {\n      await this[_diffTrees]()\n      await this.#reifyPackages()\n    } finally {\n      this.#linkedActualForDiff = null\n    }\n',
+  '    await this[_diffTrees]()\n    await this[_reifyPackages]()\n    this.#linkedActualForDiff = null\n',
+);
+const npm12Reloads = edit(
+  edit(
+    edit(
+      baseReify,
+      "const _loadShrinkwrapsAndUpdateTrees = Symbol.for('loadShrinkwrapsAndUpdateTrees')\n",
+      '',
+    ),
+    '        _loadShrinkwrapsAndUpdateTrees,\n',
+    '',
+  ),
+  '  [_loadShrinkwrapsAndUpdateTrees] () {\n    return Promise.resolve()\n      .then(() => this[_diffTrees]())\n      .then(() => this[_loadShrinkwrapsAndUpdateTrees]())\n  }\n\n',
+  '',
+);
+for (const ok of [
+  npm109ReifyPackages,
+  npm12Reloads,
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    /* this.actualTree.children */\n`),
+  edit(
+    baseReify,
+    'const linked = !this.options.global &&\n      (options.installStrategy',
+    'const linked = (options.installStrategy',
+  ),
+  npm109RootDeps,
+]) {
+  assert.equal(reifyIgnoresLinkedActualChildren(ok), true, ok);
+}
+
+// A consumer of `actualTree` the audit didn't cover would see only the root: reject.
+for (const bad of [
+  // Pullfrog's case: a read right after the trees load, outside `#buildLinkedActualForDiff`.
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    this.actualTree.inventory.size\n`),
+  // A read in another method, or a new method.
+  edit(
+    baseReify,
+    "    const registry = 'https://registry.npmjs.org/'\n",
+    "    const registry = 'https://registry.npmjs.org/'; const kids = this.actualTree.children\n",
+  ),
+  edit(
+    baseReify,
+    '  [_diffTrees] () {\n',
+    '  #countActual () {\n    return this.actualTree.inventory.size\n  }\n\n  [_diffTrees] () {\n',
+  ),
+  // A read before `this.actualTree = this.idealTree`.
+  edit(
+    baseReify,
+    '      await this.#reifyPackages()\n',
+    '      await this.#reifyPackages()\n      this.actualTree.children.size\n',
+  ),
+  edit(baseReify, assignIdeal, `    void this.actualTree.children\n${assignIdeal}`),
+  // `this.actualTree` replaced again after the ideal tree, or replaced only sometimes.
+  edit(baseReify, '    this.idealTree = null\n', '    this.idealTree = null\n    this.actualTree = oldTree\n'),
+  edit(baseReify, assignIdeal, `    if (!linked) {\n  ${assignIdeal}    }\n`),
+  // Guards dropped from the reconciliation block and the `[_diffTrees]` sites.
+  edit(
+    baseReify,
+    'if (this.diff && this.diff.filterSet.size && !linked) {',
+    'if (this.diff && this.diff.filterSet.size) {',
+  ),
+  edit(baseReify, 'if (!this.#linkedActualForDiff) {', 'if (true) {'),
+  edit(
+    baseReify,
+    'this.#linkedActualForDiff ? [this.idealTree] : [this.idealTree, this.actualTree]',
+    '[this.idealTree, this.actualTree]',
+  ),
+  edit(
+    npm109RootDeps,
+    '      || this.options.includeWorkspaceRoot && this.options.workspaces.length > 0\n',
+    '      || this.options.workspaces.length > 0\n',
+  ),
+  edit(
+    baseReify,
+    '    const filterNodes = []\n',
+    '    const filterNodes = [this.actualTree.target]\n',
+  ),
+  edit(
+    baseReify,
+    'actual: this.#linkedActualForDiff || this.actualTree,',
+    'actual: this.actualTree,',
+  ),
+  // The wrapper built only for some linked installs, or dropped before the diff or before
+  // `#reifyPackages`, whose bundle reloads diff again.
+  edit(baseReify, '    if (linked) {\n', '    if (linked && this.options.audit) {\n'),
+  edit(
+    baseReify,
+    '      await this[_diffTrees]()\n',
+    '      this.#linkedActualForDiff = null\n      await this[_diffTrees]()\n',
+  ),
+  edit(
+    baseReify,
+    '      await this.#reifyPackages()\n',
+    `      ${reset}\n      await this.#reifyPackages()\n`,
+  ),
+  edit(baseReify, '    try {\n', '    if (this.options.dryRun) return\n    try {\n'),
+  edit(
+    baseReify,
+    '      await this[_diffTrees]()\n',
+    '      if (this.options.dryRun) return\n      await this[_diffTrees]()\n',
+  ),
+  // A second reset, a field that starts set, a missing reset, a builder that clears its wrapper,
+  // a write in `[_diffTrees]`, or a reload run after the reset.
+  edit(baseReify, '    this.idealTree = null\n', `    this.idealTree = null\n    ${reset}\n`),
+  edit(baseReify, '  #linkedActualForDiff = null\n', '  #linkedActualForDiff = undefined\n'),
+  edit(baseReify, `    } finally {\n      ${reset}\n    }\n`, '    } finally {\n    }\n'),
+  edit(baseReify, '    return wrapper\n', '    wrapper = null\n    return wrapper\n'),
+  edit(
+    baseReify,
+    '    this.diff = Diff.calculate({\n',
+    '    this.#linkedActualForDiff ||= null\n    this.diff = Diff.calculate({\n',
+  ),
+  edit(
+    baseReify,
+    '    this.idealTree = null\n',
+    '    this.idealTree = null\n    this[_loadBundlesAndUpdateTrees](1)\n',
+  ),
+  ...lifecycleMutations(baseReify),
+  ...lifecycleMutations(npm109ReifyPackages),
+  ...lifecycleMutations(npm12Reloads),
+  // A reload run from `#reifyPackages` other than as a `steps` entry, a second symbol, a reload
+  // or `#reifyPackages` header missing, or a shrinkwrap reload named without its method.
+  edit(
+    baseReify,
+    '    const steps = [\n',
+    '    void this[_loadBundlesAndUpdateTrees]()\n    const steps = [\n',
+  ),
+  edit(baseReify, "const _diffTrees = Symbol('diffTrees')\n", "const _diffTrees = Symbol('diffTrees')\nconst _diffTrees2 = Symbol('diffTrees')\n"),
+  edit(baseReify, '  async #reifyPackages () {\n', '  async #reifyPackagesNow () {\n'),
+  edit(baseReify, '  [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {\n', '  [_loadBundlesAndUpdateTrees] (depth, bundlesByDepth) {\n'),
+  edit(npm12Reloads, '        _loadBundlesAndUpdateTrees,\n', '        _loadBundlesAndUpdateTrees,\n        _loadShrinkwrapsAndUpdateTrees,\n'),
+  // Comment syntax inside a comment, string, regex or template must not hide code.
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    // /*\n    this.actualTree.children.size\n    // */\n`),
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    const u = 'http://x'; this.actualTree.children.size\n`),
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    const re = /\\/\\//; this.actualTree.children.size\n`),
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    const t = \`\${'//'}\`; this.actualTree.children.size\n`),
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    this['actualTree'].children.size\n`),
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    const { actualTree } = this\n`),
+  `${baseReify}/* unterminated`,
+  `${baseReify}const s = 'unterminated\n`,
+  // `#buildLinkedActualForDiff` reading more than the root.
+  edit(baseReify, 'wrapper.fsChildren = new Set()', 'wrapper.fsChildren = actualTree.fsChildren'),
+  edit(
+    baseReify,
+    'const combined = new Map()',
+    'const combined = new Map(); for (const c of actualTree.children.values()) {}',
+  ),
+  edit(baseReify, 'const combined = new Map()', 'const combined = new Map(); actualTree.inventory.get("foo")'),
+  edit(baseReify, 'const combined = new Map()', 'const combined = new Map(); const { fsChildren } = actualTree'),
+  edit(baseReify, 'wrapper.integrity = actualTree.integrity', 'wrapper.integrity = actualTree?.integrity'),
+  edit(baseReify, 'wrapper.inventory = actualTree.inventory', 'wrapper.inventory = actualTree.inventory.values()'),
+  edit(baseReify, 'wrapper.edgesOut = actualTree.edgesOut', 'wrapper.edgesOut = actualTree["children"]'),
+  edit(baseReify, 'new IsolatedNode(actualTree)', 'new IsolatedNode(actualTree, actualTree.fsChildren)'),
+]) {
+  assert.equal(reifyIgnoresLinkedActualChildren(bad), false, bad);
+}
+
+// The active npm's own `reify.js`. A hand-audited build (by LF-normalized SHA-256) must pass. Any
+// build that passes must reject the same mutations; an unfamiliar build may instead fall back.
+const npmDir = process.argv[2];
+if (npmDir) {
+  const verified = JSON.parse(process.argv[3]);
+  const arboristLib = path.dirname(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+  // The probe runs on the file as shipped; the LF-anchored mutations run on an LF copy, so a
+  // CRLF install is tested too.
+  const realReify = fs.readFileSync(path.join(arboristLib, 'arborist', 'reify.js'), 'utf8');
+  const realReifyLf = realReify.replace(/\r\n/g, '\n');
+  const digest = crypto.createHash('sha256').update(realReifyLf).digest('hex');
+  const accepted = reifyIgnoresLinkedActualChildren(realReify);
+  if (Object.hasOwn(verified, digest)) {
+    assert.equal(accepted, true, `the audited reify.js of npm ${verified[digest]} must pass`);
+  }
+  if (accepted) {
+    assert.equal(
+      reifyIgnoresLinkedActualChildren(realReify.replace(/\r?\n/g, '\r\n')),
+      true,
+      'a CRLF copy of an accepted reify.js must pass',
+    );
+    for (const bad of [
+      edit(realReifyLf, loadTreesCall, `${loadTreesCall}    this.actualTree.inventory.size\n`),
+      edit(
+        realReifyLf,
+        loadTreesHeader,
+        `${loadTreesHeader}    void this.actualTree?.inventory.size\n`,
+      ),
+      edit(realReifyLf, `\n${assignIdeal}`, `\n    void this.actualTree.children.size\n${assignIdeal}`),
+      ...lifecycleMutations(realReifyLf),
+    ]) {
+      assert.equal(reifyIgnoresLinkedActualChildren(bad), false, `real reify.js mutated:\n${bad}`);
+    }
+  }
+}
+
+// Runtime eligibility guard checks.
+const baseArb = {
+  path: '/tmp/proj',
+  options: {
+    installStrategy: 'linked',
+    global: false,
+    packageLockOnly: false,
+    workspaces: [],
+    workspacesEnabled: true,
+  },
+};
+assert.equal(canSkipLinkedLoadActual(baseArb, {}), true);
+assert.equal(
+  canSkipLinkedLoadActual(
+    { ...baseArb, options: { ...baseArb.options, installStrategy: 'hoisted' } },
+    { installStrategy: 'linked' },
+  ),
+  true,
+);
+assert.equal(
+  canSkipLinkedLoadActual({ ...baseArb, options: { ...baseArb.options, installStrategy: 'hoisted' } }, {}),
+  false,
+);
+assert.equal(
+  canSkipLinkedLoadActual({ ...baseArb, options: { ...baseArb.options, global: true } }, {}),
+  false,
+);
+assert.equal(canSkipLinkedLoadActual(baseArb, { global: true }), false);
+assert.equal(
+  canSkipLinkedLoadActual({ ...baseArb, options: { ...baseArb.options, packageLockOnly: true } }, {}),
+  false,
+);
+assert.equal(canSkipLinkedLoadActual(baseArb, { packageLockOnly: true }), false);
+assert.equal(
+  canSkipLinkedLoadActual({ ...baseArb, options: { ...baseArb.options, workspacesEnabled: false } }, {}),
+  false,
+);
+assert.equal(canSkipLinkedLoadActual(baseArb, { workspacesEnabled: false }), false);
+assert.equal(
+  canSkipLinkedLoadActual({ ...baseArb, options: { ...baseArb.options, workspaces: ['pkg-a'] } }, {}),
+  false,
+);
+assert.equal(canSkipLinkedLoadActual(baseArb, { workspaces: ['pkg-a'] }), false);
+assert.equal(canSkipLinkedLoadActual({ ...baseArb, actualTree: {} }, {}), false);
+assert.equal(canSkipLinkedLoadActual({ ...baseArb, path: '' }, {}), false);
+"#;
+
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");
+    let mut cmd = Command::new("node");
+    cmd.args(["-e", SCRIPT]).arg(&hook);
+    if let Some((_node, npm_dir)) = common::detect_active_npm_runtime() {
+        let verified: serde_json::Map<String, serde_json::Value> =
+            common::VERIFIED_LINKED_REIFY_SHA256
+                .iter()
+                .map(|(versions, sha)| ((*sha).to_owned(), (*versions).into()))
+                .collect();
+        cmd.arg(npm_dir)
+            .arg(serde_json::Value::Object(verified).to_string());
+    }
+    let out = cmd.output().expect("run node");
+    assert!(
+        out.status.success(),
+        "guard test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+/// The linked `loadActual` skip reads the Hidden Lockfile only to prove npm's loader would not
+/// throw on it: a link to a missing target (`EMISSINGTARGET`), a link to a link, an unsupported
+/// `lockfileVersion` (`ELOCKFILEVERSION`), and any key or value shape npm 10.9 to 12.2 never
+/// write (such as an object `resolved`, which `Shrinkwrap.add` can't turn into a string) must fall
+/// back to npm's `loadActual()`, while every shape npm writes must still skip it. With an active
+/// npm, every case also runs npm's real `loadActual()` on a fresh copy of the file, which must not
+/// throw for any file the hook accepts.
+#[test]
+fn hook_hidden_lockfile_check_falls_back_where_npm_loader_throws() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { hiddenLockfileLoadsCleanly, readHiddenLockfile } = require(process.argv[1]);
+const npmDir = process.argv[2];
+
+const root = '/tmp/proj';
+const check = (data) => hiddenLockfileLoadsCleanly(JSON.stringify(data), root, path.posix);
+// A hoisted layout with one linked package, so every npm from 10.9 on reads it when fresh.
+const T = 'vendor/a';
+const base = () => ({
+  name: 'proj',
+  lockfileVersion: 3,
+  requires: true,
+  packages: {
+    [T]: { name: 'a', version: '1.0.0', dependencies: { b: '^1.0.0' } },
+    'node_modules/b': { version: '1.0.0' },
+    'node_modules/a': { resolved: T, link: true },
+  },
+});
+const withPackages = (extra) => {
+  const data = base();
+  Object.assign(data.packages, extra);
+  return data;
+};
+const withEntry = (fields) => {
+  const data = base();
+  Object.assign(data.packages[T], fields);
+  return data;
+};
+// A linked-strategy store package and its `.store/<key>` container entry.
+const S = 'node_modules/.store/c@1.0.0-x/node_modules/c';
+const withStore = (fields) => withPackages({
+  'node_modules/.store/c@1.0.0-x': {},
+  [S]: { version: '1.0.0', resolved: 'https://registry.npmjs.org/c/-/c-1.0.0.tgz', integrity: 'sha512-AAAA', ...fields },
+  'node_modules/c': { resolved: S, link: true },
+});
+const withRoot = (fields) => withPackages({ '': { name: 'proj', version: '1.0.0', ...fields } });
+// An object npm can't turn into a string: `Cannot convert object to primitive value`.
+const TRAP = { toString: 1, valueOf: 1 };
+
+// [name, Hidden Lockfile, whether the hook may skip reading it]
+const cases = [
+  ['valid linked lockfile', base(), true],
+  ['lockfileVersion 2', { ...base(), lockfileVersion: 2 }, true],
+  ['link to the root', withPackages({ 'node_modules/r': { resolved: '', link: true } }), true],
+  ['acceptDependencies string', withEntry({ acceptDependencies: { b: '^1' } }), true],
+  ['linked store package', withStore({}), true],
+  ['rich registry entry', withStore({
+    license: 'MIT', deprecated: 'use d', hasInstallScript: true, hasShrinkwrap: true,
+    dev: true, optional: true, peer: true, devOptional: true, inBundle: true, extraneous: true,
+    engines: { node: '>=18', npm: '>=9' }, os: ['darwin', 'linux'], cpu: ['arm64'], libc: ['glibc'],
+    bin: { c: 'bin/c.js' }, funding: { type: 'github', url: 'https://github.com/sponsors/c' },
+    dependencies: { b: '^1.0.0' }, optionalDependencies: { d: '^1.0.0' },
+    peerDependencies: { e: '^1.0.0' }, peerDependenciesMeta: { e: { optional: true } },
+    bundleDependencies: ['b'], acceptDependencies: { b: '^1' },
+  }), true],
+  ['funding string', withStore({ funding: 'https://example.com/fund' }), true],
+  ['funding list', withStore({ funding: ['https://example.com/fund', { type: 'opencollective', url: 'https://opencollective.com/c', active: true }] }), true],
+  ['peerDependenciesMeta with npm-preserved extra fields', withStore({
+    peerDependencies: { peer: '^1.0.0' },
+    peerDependenciesMeta: { peer: { optional: true, reason: 'Only used by the adapter', details: { minVersion: 2 } } },
+  }), true],
+  ['legacy engines and os', withStore({ engines: ['node >= 0.8'], os: 'darwin' }), true],
+  ['license object without type', withStore({ license: { url: 'https://example.com/license' } }), true],
+  ['workspace entry', withEntry({ workspaces: ['packages/*'], devDependencies: { b: '^1.0.0' } }), true],
+  ['npm 12 patch and extension records', withStore({
+    patched: { path: 'patches/c.patch', integrity: 'sha512-BBBB' },
+    packageExtensionsApplied: { selector: 'c@1', dependencies: ['b'], peerDependenciesMeta: ['e'] },
+    npmExtensionApplied: { extensionPoint: 'transformManifest', optionalDependencies: ['d'] },
+  }), true],
+  ['root entry', withRoot({ workspaces: { packages: ['vendor/*'], extra: 'kept' }, dependencies: { a: '^1.0.0' }, packageExtensionsHash: 'sha512-CCCC', npmExtensionHash: 'sha512-DDDD' }), true],
+  ['link with dependency flags', withPackages({ 'node_modules/a': { resolved: T, link: true, dev: true, optional: false } }), true],
+  ['top level without name', (({ name, ...rest }) => ({ ...rest, version: '1.0.0' }))(base()), true],
+  // Pullfrog's case: without an `integrity`, `Shrinkwrap.add` matches the entry's `resolved`
+  // against `/^file:/` and throws.
+  ['object resolved on a store entry', withStore({ resolved: TRAP, integrity: undefined }), false],
+  ['object resolved with integrity', withStore({ resolved: TRAP }), false],
+  ['object resolved on a hoisted entry', withEntry({ resolved: TRAP }), false],
+  ['object integrity', withStore({ integrity: TRAP }), false],
+  ['object version', withStore({ version: TRAP }), false],
+  ['object license', withStore({ license: TRAP }), false],
+  ['object deprecated', withStore({ deprecated: TRAP }), false],
+  ['object engines', withStore({ engines: TRAP }), false],
+  ['numeric engine range', withStore({ engines: { node: 18 } }), false],
+  ['object funding', withStore({ funding: TRAP }), false],
+  ['object in funding list', withStore({ funding: ['https://example.com/fund', TRAP] }), false],
+  ['object bin', withStore({ bin: TRAP }), false],
+  ['numeric bin path', withStore({ bin: { c: 5 } }), false],
+  ['object os', withStore({ os: TRAP }), false],
+  ['numeric os item', withStore({ os: [5] }), false],
+  ['object cpu', withStore({ cpu: TRAP }), false],
+  ['boolean bundleDependencies', withStore({ bundleDependencies: true }), false],
+  ['object peerDependenciesMeta entry', withStore({ peerDependencies: { e: '^1.0.0' }, peerDependenciesMeta: { e: TRAP } }), false],
+  ['null peerDependenciesMeta entry', withStore({ peerDependencies: { e: '^1.0.0' }, peerDependenciesMeta: { e: null } }), false],
+  ['non-boolean peerDependenciesMeta optional', withStore({ peerDependencies: { e: '^1.0.0' }, peerDependenciesMeta: { e: { optional: 'yes' } } }), false],
+  ['trap inside peerDependenciesMeta extra field', withStore({ peerDependencies: { e: '^1.0.0' }, peerDependenciesMeta: { e: { optional: true, reason: TRAP } } }), false],
+  ['object workspaces', withEntry({ workspaces: TRAP }), false],
+  ['workspaces without packages', withRoot({ workspaces: { nohoist: ['**'] } }), false],
+  ['string hasInstallScript', withStore({ hasInstallScript: 'yes' }), false],
+  ['object patched', withStore({ patched: TRAP }), false],
+  ['object extension selector', withStore({ packageExtensionsApplied: { selector: TRAP } }), false],
+  ['extension hash off the root', withStore({ packageExtensionsHash: 'sha512-CCCC' }), false],
+  ['unknown entry field', withStore({ foo: 'x' }), false],
+  ['bundledDependencies spelling', withStore({ bundledDependencies: ['b'] }), false],
+  ['object root name', withRoot({ name: TRAP }), false],
+  ['object root workspaces', withRoot({ workspaces: TRAP }), false],
+  ['link root entry', withPackages({ '': { resolved: T, link: true } }), false],
+  ['link with an object field', withPackages({ 'node_modules/a': { resolved: T, link: true, extra: TRAP } }), false],
+  ['link with a name', withPackages({ 'node_modules/a': { resolved: T, link: true, name: 'a' } }), false],
+  ['link with an object flag', withPackages({ 'node_modules/a': { resolved: T, link: true, dev: TRAP } }), false],
+  ['link set to 1', withPackages({ 'node_modules/a': { resolved: T, link: 1 } }), false],
+  ['object top-level name', { ...base(), name: TRAP }, false],
+  ['numeric top-level version', { ...base(), version: 1 }, false],
+  ['string requires', { ...base(), requires: 'true' }, false],
+  ['top-level dependencies', { ...base(), dependencies: {} }, false],
+  ['unknown top-level field', { ...base(), resolved: 'x' }, false],
+  ['missing link target', withPackages({ 'node_modules/z': { resolved: 'vendor/z', link: true } }), false],
+  ['missing linked store target', withPackages({ 'node_modules/z': { resolved: 'node_modules/.store/z@1.0.0-x/node_modules/z', link: true } }), false],
+  ['link to itself', withPackages({ 'node_modules/s': { resolved: 'node_modules/s', link: true } }), false],
+  ['link to an earlier link', withPackages({ 'node_modules/c': { resolved: 'node_modules/a', link: true } }), false],
+  ['link to a later link', { ...base(), packages: { 'node_modules/c': { resolved: 'node_modules/a', link: true }, ...base().packages } }, false],
+  ['link outside the root', withPackages({ 'node_modules/o': { resolved: '..', link: true } }), false],
+  ['link target named __proto__', withPackages({ 'node_modules/p': { resolved: '__proto__', link: true } }), false],
+  ['link without resolved', withPackages({ 'node_modules/a': { link: true } }), false],
+  ['link with numeric resolved', withPackages({ 'node_modules/a': { resolved: 5, link: true } }), false],
+  ['lockfileVersion 1', { ...base(), lockfileVersion: 1 }, false],
+  ['lockfileVersion 4', { ...base(), lockfileVersion: 4 }, false],
+  ['lockfileVersion 5', { ...base(), lockfileVersion: 5 }, false],
+  ['lockfileVersion "5"', { ...base(), lockfileVersion: '5' }, false],
+  ['lockfileVersion 5 without packages', { lockfileVersion: 5 }, false],
+  ['no lockfileVersion', (({ lockfileVersion, ...rest }) => rest)(base()), false],
+  ['no packages', { lockfileVersion: 3 }, false],
+  ['null packages', { lockfileVersion: 3, packages: null }, false],
+  ['array packages', { lockfileVersion: 3, packages: [] }, false],
+  ['null entry', withPackages({ 'node_modules/q': null }), false],
+  ['numeric entry', withPackages({ 'node_modules/q': 5 }), false],
+  ['string entry', withPackages({ 'node_modules/q': 'x' }), false],
+  ['null root entry', withPackages({ '': null }), false],
+  ['numeric dependency spec', withEntry({ dependencies: { b: 1 } }), false],
+  ['null optional dependency spec', withEntry({ optionalDependencies: { b: null } }), false],
+  ['object peer dependency spec', withEntry({ peerDependencies: { b: {} } }), false],
+  ['numeric acceptDependencies', withEntry({ acceptDependencies: { b: 5 } }), false],
+  ['dependency named constructor', withEntry({ dependencies: { constructor: '^1.0.0' } }), false],
+  ['object name', withEntry({ name: { toString: 1, valueOf: 1 } }), false],
+  ['numeric bin item', withEntry({ bin: [5] }), false],
+  ['null document', null, false],
+  ['array document', [], false],
+];
+for (const [name, data, expected] of cases) {
+  assert.equal(check(data), expected, name);
+}
+// npm's reader: missing and empty files are ignored, unparsable text is left to npm.
+assert.equal(hiddenLockfileLoadsCleanly('', root, path.posix), true, 'empty file');
+assert.equal(hiddenLockfileLoadsCleanly('\ufeff' + JSON.stringify(base()), root, path.posix), true, 'BOM');
+assert.equal(hiddenLockfileLoadsCleanly('{"packages":', root, path.posix), false, 'truncated JSON');
+assert.equal(hiddenLockfileLoadsCleanly('<<<<<<< HEAD\n{}', root, path.posix), false, 'conflict markers');
+
+// Link targets resolve as Arborist's `relpath(root, resolve(root, resolved))`, on POSIX and
+// Windows, whether or not `resolved` is already canonical.
+const relpath = (p, r, resolved) => p.relative(r, p.resolve(r, resolved)).replace(/\\/g, '/');
+const A = 'node_modules/.store/a@1.0.0-x/node_modules/a';
+const spellings = [
+  [path.posix, '/tmp/proj', [
+    A, `./${A}`, `${A}/`, `node_modules/x/../${A.slice('node_modules/'.length)}`,
+    `/tmp/proj/${A}`, 'node_modules//.store/a@1.0.0-x/node_modules/a', 'node_modules\\.store\\a',
+    '../proj/node_modules/a', 'node_modules/..', '.', 'a:b/c',
+  ]],
+  [path.win32, 'C:\\proj', [
+    A, A.replace(/\//g, '\\'), `.\\${A}`, 'node_modules\\x\\..\\.store\\a@1.0.0-x\\node_modules\\a',
+    `C:\\proj\\${A}`, 'C:\\other\\x', '..\\proj\\node_modules\\a', 'C:node_modules\\a', 'node_modules/..',
+  ]],
+];
+for (const [p, r, resolveds] of spellings) {
+  for (const resolved of resolveds) {
+    const target = relpath(p, r, resolved);
+    const linkTo = (location) => JSON.stringify({
+      lockfileVersion: 3,
+      packages: { [location]: { version: '1.0.0' }, 'node_modules/l': { resolved, link: true } },
+    });
+    if (target === '') {
+      assert.equal(hiddenLockfileLoadsCleanly(linkTo('x'), r, p), true, `${resolved} is the root`);
+      continue;
+    }
+    assert.equal(hiddenLockfileLoadsCleanly(linkTo(target), r, p), true, `${resolved} -> ${target}`);
+    if (target !== resolved) {
+      assert.equal(hiddenLockfileLoadsCleanly(linkTo(resolved), r, p), false, `${resolved} is not ${target}`);
+    }
+  }
+}
+
+(async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'hidden-lockfile-'));
+  try {
+    const project = path.join(tmp, 'read');
+    fs.mkdirSync(path.join(project, 'node_modules'), { recursive: true });
+    assert.equal(await readHiddenLockfile(fs, path, project), '', 'ENOENT');
+    const hidden = path.join(project, 'node_modules', '.package-lock.json');
+    fs.writeFileSync(hidden, '');
+    assert.equal(await readHiddenLockfile(fs, path, project), '', 'empty file');
+    fs.writeFileSync(hidden, '{"lockfileVersion":3}');
+    assert.equal(await readHiddenLockfile(fs, path, project), '{"lockfileVersion":3}');
+    fs.rmSync(hidden);
+    fs.mkdirSync(hidden);
+    assert.equal(await readHiddenLockfile(fs, path, project), null, 'EISDIR');
+
+    if (!npmDir) {
+      return;
+    }
+    // npm's real loader on each case, laid out so the Hidden Lockfile is fresh where it can be:
+    // a directory per entry, a symlink per link, and a lockfile mtime after all of them.
+    const Arborist = require(path.join(npmDir, 'node_modules/@npmcli/arborist'));
+    const threw = new Set();
+    const fresh = new Set();
+    for (const [index, [name, data]] of cases.entries()) {
+      const dir = path.join(tmp, String(index));
+      fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'proj', version: '1.0.0', dependencies: { a: '^1.0.0' } }));
+      const packages = data && typeof data.packages === 'object' && data.packages ? data.packages : {};
+      const links = [];
+      for (const [location, meta] of Object.entries(packages)) {
+        if (!location || location.startsWith('..')) continue;
+        if (meta && meta.link && typeof meta.resolved === 'string' && meta.resolved) {
+          links.push([location, meta.resolved]);
+        } else {
+          fs.mkdirSync(path.join(dir, location), { recursive: true });
+        }
+      }
+      for (const [location, resolved] of links) {
+        const at = path.join(dir, location);
+        fs.mkdirSync(path.dirname(at), { recursive: true });
+        try {
+          fs.symlinkSync(path.relative(path.dirname(at), path.resolve(dir, resolved)), at);
+        } catch {}
+      }
+      const file = path.join(dir, 'node_modules', '.package-lock.json');
+      const text = JSON.stringify(data);
+      fs.writeFileSync(file, text);
+      const later = new Date(Date.now() + 3600e3);
+      fs.utimesSync(file, later, later);
+      let error = null;
+      try {
+        const tree = await new Arborist({ path: dir }).loadActual();
+        if (tree.meta && tree.meta.loadedFromDisk) {
+          fresh.add(name);
+        }
+      } catch (err) {
+        error = err;
+        threw.add(name);
+      }
+      if (hiddenLockfileLoadsCleanly(text, dir, path)) {
+        assert.equal(error, null, `${name}: npm threw ${error && (error.code || error.message)} on a lockfile the hook skips`);
+      }
+    }
+    // Every npm from 10.9 on throws on these, so the fixtures are fresh and the check above ran.
+    for (const name of ['valid linked lockfile', 'missing link target', 'link to an earlier link', 'numeric dependency spec', 'object resolved on a hoisted entry']) {
+      assert.equal(threw.has(name), name !== 'valid linked lockfile', `npm loader on ${name}`);
+    }
+    // npm 11 and later also read the `.store` layout (npm 10.9 finds its Hidden Lockfile stale).
+    if (fresh.has('linked store package')) {
+      assert.ok(threw.has('object resolved on a store entry'), 'npm loader on object resolved on a store entry');
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");
+    let mut cmd = Command::new("node");
+    cmd.env_remove("NODE_OPTIONS")
+        .args(["-e", SCRIPT])
+        .arg(&hook);
+    if let Some((_node, npm_dir)) = common::detect_active_npm_runtime() {
+        cmd.arg(npm_dir);
+    }
+    let out = cmd.output().expect("run node");
+    assert!(
+        out.status.success(),
+        "Hidden Lockfile check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

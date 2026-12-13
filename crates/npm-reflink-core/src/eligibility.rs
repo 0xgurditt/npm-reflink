@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
@@ -469,6 +470,35 @@ impl NpmRuntime {
             return false;
         };
         rebuild.contains("NODE_PATH")
+    }
+
+    /// Whether the active npm updates an existing `install-strategy=linked` tree the way
+    /// [`crate::reconcile::plan_linked_reconcile`] mirrors (`npm/cli` `v11.19.0` and later): the
+    /// diff against the ideal store entries found on disk (`#buildLinkedActualForDiff`, with
+    /// `#linkTargetMismatch`), the sweep of orphaned store entries, top-level links and `.bin`
+    /// entries afterwards (`#cleanOrphanedStoreEntries`), and an install summary that counts the
+    /// added store packages (`reify-output.js`). Older npm 11 releases and npm 10 lack the sweep.
+    pub fn supports_linked_in_place(&self) -> bool {
+        let Ok(reify) = fs::read_to_string(
+            self.npm_dir
+                .join("node_modules/@npmcli/arborist/lib/arborist/reify.js"),
+        ) else {
+            return false;
+        };
+        let markers = [
+            "#buildLinkedActualForDiff",
+            "#linkTargetMismatch",
+            "#cleanOrphanedStoreEntries",
+            "#cleanOrphanedTopLevelLinks",
+            "#cleanStaleBinLinks",
+            "isStaleRealPkg",
+            "child.resolved?.startsWith('file:.store/') && !existsSync(child.realpath)",
+        ];
+        if !markers.iter().all(|marker| reify.contains(marker)) {
+            return false;
+        }
+        fs::read_to_string(self.npm_dir.join("lib/utils/reify-output.js"))
+            .is_ok_and(|output| output.contains("d.ideal.isInStore && !d.ideal.isLink"))
     }
 
     /// Whether the active npm's `npm ci` prunes the lockfile entries marked `extraneous`, or
@@ -1584,6 +1614,7 @@ impl Eligibility {
             platform,
             lockfile,
             None,
+            None,
             manifests,
             None,
             &mut FirstReason,
@@ -1713,6 +1744,14 @@ pub struct Plan {
     /// listed in a `hoisted` install's Hidden Lockfile as npm lists them. Never serialized.
     #[serde(skip)]
     pub orphaned_extraneous: Vec<String>,
+    /// The `bin` rewrites `npm install` saves in `package-lock.json` only for the packages it
+    /// links, by lockfile location: on npm 11 and later, `bin-links` normalizes the `bin` of each
+    /// package it adds or replaces (`link-bins.js` mutates `node.package`), while a package it
+    /// keeps saves the lockfile's own `bin`. `lockfile_save` applies them all and
+    /// `noop_lockfile_save` none; an in-place update applies those of the packages it
+    /// materializes. `None` removes `bin`. Never serialized.
+    #[serde(skip)]
+    pub materialize_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>>,
 }
 
 /// Whether npm normalizes `node`'s `bin` during materialization: `bin-links` mutates
@@ -1754,6 +1793,39 @@ pub struct LockfileSave {
 }
 
 impl Plan {
+    /// The `package-lock.json` `npm install` saves after updating the existing tree in place,
+    /// where it links (and so normalizes the `bin` of) only the packages at `materialized`: the
+    /// no-op save (or the lockfile as it is, `lockfile_raw`) with their
+    /// [`Self::materialize_bin_edits`]. `None` when npm leaves the lockfile as it is.
+    pub fn in_place_lockfile_save(
+        &self,
+        lockfile_raw: &str,
+        materialized: &BTreeSet<&str>,
+        format: &crate::json_format::JsonFormat,
+    ) -> Result<Option<LockfileSave>, String> {
+        let edits: BTreeMap<String, Option<BTreeMap<String, String>>> = self
+            .materialize_bin_edits
+            .iter()
+            .filter(|(loc, _)| materialized.contains(loc.as_str()))
+            .map(|(loc, edit)| (loc.clone(), edit.clone()))
+            .collect();
+        let noop = self.noop_lockfile_save.as_deref();
+        if edits.is_empty() {
+            return Ok(noop.cloned());
+        }
+        let Some(fresh) = self.lockfile_save.as_deref() else {
+            return Err("a `bin` edit without a lockfile save".to_owned());
+        };
+        let base = noop.map_or(lockfile_raw, |save| save.contents.as_str());
+        let base = base.strip_prefix('\u{feff}').unwrap_or(base);
+        let contents = crate::extraneous::edit_lockfile_bins(base, &edits, format.newline())?;
+        Ok(Some(LockfileSave {
+            file: fresh.file.clone(),
+            contents,
+            reason: fresh.reason,
+        }))
+    }
+
     /// Whether this plan materializes npm's `install-strategy=linked` (`node_modules/.store`)
     /// layout.
     pub fn is_linked(&self) -> bool {
@@ -2534,6 +2606,14 @@ pub struct EvaluatedDir {
     pub argv: Vec<String>,
     /// What the local integrity lookup did for entries without a SHA-512.
     pub integrity_lookup: LookupStats,
+    /// Set on an `npm install` that is ineligible only because its lockfile is missing or out of
+    /// sync with the manifests, with supported flags and config: once npm's Arborist resolves the
+    /// tree, the Fast-Path may install the lockfile it would save (see
+    /// [`IntegrityDirs::resolved_lockfile`]).
+    pub resolvable: bool,
+    /// Why an otherwise [`Self::resolvable`] install isn't: its existing tree has a lockfile the
+    /// in-place update leaves to npm (see [`in_place_blocker`]).
+    pub unresolvable_because: Option<&'static str>,
 }
 
 /// Where an evaluation looks up SHA-512 digests for lockfile entries without one: the Package
@@ -2548,6 +2628,14 @@ pub struct IntegrityDirs {
     /// Plan a registry entry with `resolved` whose SHA-512 neither source has as an
     /// [`IntegrityFetch`] instead of reporting it. Only a run that can answer `prefetch` sets it.
     pub fetch_misses: bool,
+    /// The lockfile npm's Arborist resolved and would save, evaluated in place of the one on disk
+    /// (which may be missing or out of sync). The project's manifests and config still come from
+    /// disk.
+    pub resolved_lockfile: Option<Arc<str>>,
+    /// With [`Self::resolved_lockfile`], the dependency key order of each resolved node whose
+    /// order in Arborist's memory differs from the lockfile's, which `install-strategy=linked`
+    /// store keys follow (see [`crate::linked::ManifestKeyOrder`]).
+    pub resolved_key_orders: Option<Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>>,
 }
 
 impl IntegrityDirs {
@@ -2783,6 +2871,8 @@ fn evaluate_dir_in<S: ReasonSink>(
         manifests: None,
         argv: Vec::new(),
         integrity_lookup: LookupStats::default(),
+        resolvable: false,
+        unresolvable_because: None,
     };
 
     let (command, args) = match explicit_command {
@@ -2830,19 +2920,23 @@ fn evaluate_dir_in<S: ReasonSink>(
         }
     };
 
-    let lock_raw = match fs::read_to_string(&lock_path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return ineligible(IneligibleReason::MissingLockfile {
-                path: lock_path.display().to_string(),
-            });
-        }
-        Err(err) => {
-            return ineligible(IneligibleReason::InvalidLockfile {
-                detail: err.to_string(),
-            });
-        }
-    };
+    let resolved = dirs.resolved_lockfile.as_deref();
+    let lock_raw =
+        match resolved.map_or_else(|| fs::read_to_string(&lock_path), |raw| Ok(raw.to_owned())) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut evaluated = ineligible(IneligibleReason::MissingLockfile {
+                    path: lock_path.display().to_string(),
+                });
+                evaluated.resolvable = install_flags_and_config_supported(&command, &args, &config);
+                return evaluated;
+            }
+            Err(err) => {
+                return ineligible(IneligibleReason::InvalidLockfile {
+                    detail: err.to_string(),
+                });
+            }
+        };
 
     let lockfile = match Lockfile::parse_with_path(&lock_raw, &lock_path) {
         Ok(lock) => lock,
@@ -2886,13 +2980,16 @@ fn evaluate_dir_in<S: ReasonSink>(
         &config.platform,
         &lockfile,
         Some(&lock_raw),
+        dirs.resolved_key_orders.as_deref(),
         &manifests,
         Some(cwd),
         sink,
         &mut lookup,
     ) {
         Ok(mut plan) => {
-            let needs_write = plan.lockfile_save.is_some() || plan.noop_lockfile_save.is_some();
+            // Arborist saves a lockfile it resolved itself.
+            let needs_write = resolved.is_none()
+                && (plan.lockfile_save.is_some() || plan.noop_lockfile_save.is_some());
             if let Some(file) = lock_path.file_name() {
                 let file = file.to_string_lossy().into_owned();
                 if let Some(save) = plan.lockfile_save.as_mut() {
@@ -2952,6 +3049,22 @@ fn evaluate_dir_in<S: ReasonSink>(
         }
         Err(reason) => Eligibility::Ineligible(reason),
     };
+    // A lockfile out of sync with the manifests is all that stops this `npm install`: the flags
+    // and config were checked before the sync.
+    let mut resolvable = resolved.is_none()
+        && InstallCommand::parse(&command) == Some(InstallCommand::Install)
+        && matches!(
+            decision,
+            Eligibility::Ineligible(
+                IneligibleReason::ManifestOutOfSync { .. }
+                    | IneligibleReason::WorkspaceOutOfSync { .. }
+            )
+        );
+    let mut unresolvable_because = None;
+    if resolvable && let Some(why) = in_place_blocker(cwd, &lockfile) {
+        resolvable = false;
+        unresolvable_because = Some(why);
+    }
     // Only a collecting sink gets past an unsupported flag, so a real install keeps its arguments
     // as given.
     let argv = cli.normalized.take().unwrap_or(args.args);
@@ -2962,7 +3075,58 @@ fn evaluate_dir_in<S: ReasonSink>(
         manifests: Some(manifests),
         argv,
         integrity_lookup: lookup.stats,
+        resolvable,
+        unresolvable_because,
     }
+}
+
+/// Why updating the existing `node_modules` in place would go to npm whatever Arborist resolves,
+/// judged before Arborist resolves anything: the Hidden Lockfile lists an extraneous entry whose
+/// parent folder has no entry. npm never installs one (see [`crate::extraneous::orphaned`]), so
+/// that entry is missing from disk, and `assertNoNewer` makes npm read the whole tree from disk
+/// instead of the Hidden Lockfile (as `crate::reconcile` refuses to). Only a `hoisted` Hidden
+/// Lockfile lists one. A post-resolve Fast-Path Install would decline only after Arborist
+/// resolved and the Fast-Path planned, so npm installs from the start. Reads the Hidden Lockfile
+/// only when the lockfile has such an entry.
+fn in_place_blocker(cwd: &Path, lockfile: &Lockfile<'_>) -> Option<&'static str> {
+    let packages = lockfile.packages.as_ref()?;
+    let orphans = match crate::extraneous::orphaned(packages) {
+        Ok(orphans) if orphans.is_empty() => return None,
+        Ok(orphans) => orphans,
+        Err(_) => return Some("the lockfile has extraneous entries npm can't install"),
+    };
+    let hidden = fs::read_to_string(cwd.join(crate::hidden_lockfile::HIDDEN_LOCKFILE_REL)).ok()?;
+    orphans
+        .iter()
+        .any(|loc| serde_json::to_string(loc).is_ok_and(|key| hidden.contains(&format!("{key}:"))))
+        .then_some("the Hidden Lockfile lists extraneous entries npm never installs")
+}
+
+/// Whether `command` is `install` and its flags and effective npm config are all supported, so
+/// that only a missing lockfile keeps it off the Fast-Path Install.
+fn install_flags_and_config_supported(
+    command: &str,
+    args: &CommandArgs,
+    config: &NpmConfig,
+) -> bool {
+    if InstallCommand::parse(command) != Some(InstallCommand::Install) {
+        return false;
+    }
+    let argv_refs: Vec<&str> = args.args.iter().map(String::as_str).collect();
+    let mut cli = CliArgv {
+        args: &argv_refs,
+        command_at: args.command_at,
+        nopt: args.nopt,
+        normalized: None,
+    };
+    parse_cli_flags_in(
+        &mut FirstReason,
+        &mut cli,
+        config.defines_script_policy_keys(),
+        config.npm_major,
+    )
+    .and_then(|layer| flatten_config_in(&mut FirstReason, config, &layer, InstallCommand::Install))
+    .is_ok()
 }
 
 /// Plans `command` again against `lockfile_raw`, an in-memory lockfile, reusing the npm config and
@@ -2996,6 +3160,7 @@ pub(crate) fn evaluate_lockfile_raw(
         &config.platform,
         &lockfile,
         Some(lockfile_raw),
+        dirs.resolved_key_orders.as_deref(),
         manifests,
         Some(cwd),
         &mut FirstReason,
@@ -3257,6 +3422,7 @@ fn evaluate_inner<S: ReasonSink>(
     platform: &Platform,
     lockfile: &Lockfile<'_>,
     lockfile_raw: Option<&str>,
+    key_orders: Option<&BTreeMap<String, crate::linked::ManifestKeyOrder>>,
     manifests: &ProjectManifests<'_>,
     cwd: Option<&Path>,
     sink: &mut S,
@@ -4475,6 +4641,19 @@ fn evaluate_inner<S: ReasonSink>(
         LockfileSaves::default()
     };
 
+    // `fresh_bin_edits` holds every edit of `always_bin_edits` (a planned node's normalized `bin`
+    // replaces a kept raw one), so a save for some materialized packages is the no-op save plus
+    // their entries here.
+    let materialize_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>> =
+        if saves.fresh.is_some() {
+            fresh_bin_edits
+                .into_iter()
+                .filter(|(loc, edit)| always_bin_edits.get(loc) != Some(edit))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+
     let plan = Plan {
         command: cmd,
         lockfile_version,
@@ -4506,9 +4685,17 @@ fn evaluate_inner<S: ReasonSink>(
         node_constructor_normalizes_bin: cached_node_norm_bin.flatten() == Some(true),
         raw_bin_diff_checks: raw_bin_diff_checks.into_boxed_slice(),
         orphaned_extraneous,
+        materialize_bin_edits,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
-        match crate::linked::build_linked_plan(plan, lockfile_raw, lockfile, manifests, cwd) {
+        match crate::linked::build_linked_plan(
+            plan,
+            lockfile_raw,
+            key_orders,
+            lockfile,
+            manifests,
+            cwd,
+        ) {
             Ok(mut linked_plan) => {
                 if !linked_raw_bin_nodes.is_empty()
                     && let Some(linked_meta) = linked_plan.linked.as_ref()

@@ -100,6 +100,14 @@ impl PlannedBinLink {
         self.workspace_target.is_some() && !plan.is_store_link(&self.node_path)
     }
 
+    /// The bin's target file under `cwd`, inside [`Self::package_rel`].
+    pub fn target_path(&self, cwd: &Path) -> PathBuf {
+        join_posix(
+            &join_posix(cwd, self.package_rel()),
+            &self.target_rel_in_pkg,
+        )
+    }
+
     /// Whether the `.bin` entry at `cwd` already points where this link would.
     pub fn is_in_place(&self, cwd: &Path) -> bool {
         fs::read_link(join_posix(cwd, &self.link_rel_path))
@@ -382,15 +390,11 @@ pub fn relink_bins(
 ) -> Result<usize, BinLinksError> {
     let mut relinked = 0;
     for bin in bins {
-        validate_relink(bin)?;
+        if !needs_relink(cwd, bin)? {
+            continue;
+        }
         let pkg_root = join_posix(cwd, bin.package_rel());
         let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
-        if !bin_target_exists(&pkg_root, &target_abs, bin)? {
-            continue;
-        }
-        if bin.is_in_place(cwd) {
-            continue;
-        }
         let link_abs = join_posix(cwd, &bin.link_rel_path);
         let bin_dir = join_posix(cwd, &bin.bin_dir_rel);
         if fs::symlink_metadata(&bin_dir).is_err() {
@@ -420,6 +424,31 @@ pub fn relink_bins(
         relinked += 1;
     }
     Ok(relinked)
+}
+
+/// The bins of `bins` that [`relink_bins`] would link at `cwd` as it stands: each one whose target
+/// file exists and whose `.bin` entry isn't already in place. An in-place update moves aside what
+/// is at each one's path first, so it can put it back.
+pub fn bins_to_relink<'a>(
+    cwd: &Path,
+    bins: &'a [PlannedBinLink],
+) -> Result<Vec<&'a PlannedBinLink>, BinLinksError> {
+    let mut pending = Vec::new();
+    for bin in bins {
+        if needs_relink(cwd, bin)? {
+            pending.push(bin);
+        }
+    }
+    Ok(pending)
+}
+
+/// Whether [`relink_bins`] links `bin` at `cwd`: it is a bin [`plan_bin_links`] would plan, its
+/// target file exists, and its `.bin` entry isn't already in place.
+fn needs_relink(cwd: &Path, bin: &PlannedBinLink) -> Result<bool, BinLinksError> {
+    validate_relink(bin)?;
+    let pkg_root = join_posix(cwd, bin.package_rel());
+    let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
+    Ok(bin_target_exists(&pkg_root, &target_abs, bin)? && !bin.is_in_place(cwd))
 }
 
 /// Fixes the target of each bin in `bins` that exists in the live tree at `cwd`, as `bin-links`
@@ -667,6 +696,55 @@ fn fix_bin_target(path: &Path, umask: Umask) -> Result<(), BinLinksError> {
     ensure_executable_without_mutating_store(path, umask)
 }
 
+/// What [`relink_bins`] (through `fix_bin_target`) would do to an existing bin target file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinTargetFix {
+    /// Leaves it as it is.
+    None,
+    /// Changes its mode in place; `mode` is its current mode (permission bits).
+    Chmod { mode: u32 },
+    /// Replaces it with a new file (a rewritten hashbang, or a private copy of a hardlinked
+    /// file), leaving its current inode alone.
+    Replace,
+}
+
+/// What `fix_bin_target` would do to the bin target at `path` under `umask`, without changing
+/// it, so a caller can record what it needs to put the file back.
+pub fn bin_target_fix(path: &Path, umask: Umask) -> Result<BinTargetFix, BinLinksError> {
+    if is_windows_hashbang_file(path)? {
+        return Ok(BinTargetFix::Replace);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let meta = fs::metadata(path).map_err(|source| BinLinksError::Io {
+            operation: "metadata",
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Ok(BinTargetFix::None);
+        }
+        let mode = meta.permissions().mode();
+        if meta.nlink() > 1 {
+            return Ok(if mode & 0o111 == 0o111 {
+                BinTargetFix::None
+            } else {
+                BinTargetFix::Replace
+            });
+        }
+        if mode & 0o777 != umask.exec_mode() {
+            return Ok(BinTargetFix::Chmod {
+                mode: mode & 0o7777,
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = umask;
+    Ok(BinTargetFix::None)
+}
+
 /// Mirrors `bin-links/lib/fix-bin.js#L11-L29` (`isWindowsHashBang` / `isWindowsHashbangFile`).
 fn is_windows_hashbang_file(path: &Path) -> Result<bool, BinLinksError> {
     let Ok(mut file) = fs::File::open(path) else {
@@ -908,6 +986,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         }
     }
 

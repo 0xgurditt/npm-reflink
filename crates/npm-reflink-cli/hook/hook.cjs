@@ -798,6 +798,9 @@ function createInstallProgress(startedAt) {
 // npm's `logColor`, which npm passes its display's `load` as `stderrColor` once it has loaded
 // its config from argv, the environment and every npmrc. `preloadNpmDisplay` keeps it here.
 let npmStderrColor = true;
+// Set once the post-resolve Fast-Path Install (see `patchArboristReify`) installed the tree npm
+// resolved: the install UI on npm's path then names the Fast-Path instead of the fallback.
+let postResolveInstalled = false;
 
 // The open display, if any.
 function installProgress() {
@@ -1418,10 +1421,10 @@ function installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt
           ...data,
           elapsedMs: Math.max(0, Date.now() - startedAt),
           npmVersion,
-          via: 'npm',
-          note,
+          via: postResolveInstalled ? 'fast path' : 'npm',
+          note: postResolveInstalled ? 'resolved by npm' : note,
           sources:
-            hits + prefetched + misses > 0
+            !postResolveInstalled && hits + prefetched + misses > 0
               ? [
                   `${hits} from store`,
                   ...(prefetched > 0 ? [`${prefetched} downloaded`] : []),
@@ -2752,6 +2755,63 @@ function putTreesBack(fs, trees) {
     }
     dropRecord(fs, record);
   }
+}
+
+// The absolute path of a staging tree a `fast-path` run with `--staging-tag` announced as `rel`
+// (`{"notice":"staging"}`, relative to `cwd`), or `null` unless it is a plain path under `cwd`
+// named with the run's `pid` and `tag` (`<name>.npm-reflink-tmp-<pid>-<tag>`, with an optional
+// `-<n>`).
+function ownedStagingPath(path, cwd, rel, pid, tag) {
+  if (typeof rel !== 'string' || rel.length === 0 || rel.length > 4096 || !pid || !tag) {
+    return null;
+  }
+  const parts = rel.split('/');
+  const plain = (part) =>
+    part !== '' &&
+    part !== '.' &&
+    part !== '..' &&
+    !/[\\\0]/.test(part) &&
+    !(process.platform === 'win32' && part.includes(':'));
+  if (!parts.every(plain)) {
+    return null;
+  }
+  const name = parts[parts.length - 1];
+  const marker = `.npm-reflink-tmp-${pid}-${tag}`;
+  const at = name.indexOf(marker);
+  if (at <= 0 || !/^(?:-[0-9]+)?$/.test(name.slice(at + marker.length))) {
+    return null;
+  }
+  const root = path.resolve(cwd);
+  const abs = path.resolve(root, ...parts);
+  const back = path.relative(root, abs);
+  if (!back || back === '..' || back.startsWith('..' + path.sep) || path.isAbsolute(back)) {
+    return null;
+  }
+  return abs;
+}
+
+// Once a `fast-path` run that never published has exited, removes each staging tree in
+// `announced` (absolute paths from `ownedStagingPath`) that is still there (a signal or a crash
+// ended the run before it cleaned up), parked for the detached remover as the run parks its own.
+// Only directories at the exact paths the run announced are touched. Clears `announced` and
+// returns how many it removed.
+function reclaimStaging(fs, path, announced, bin, label) {
+  const left = [];
+  for (const abs of announced) {
+    try {
+      if (fs.lstatSync(abs).isDirectory()) {
+        left.push({ aside: abs, record: null });
+      }
+    } catch {
+      // Gone: the run removed or parked it.
+    }
+  }
+  announced.clear();
+  if (left.length > 0) {
+    debugLog(`${label}: removing ${left.length} staging trees the run left behind`);
+    discardTrees(fs, path, left, bin);
+  }
+  return left.length;
 }
 
 // Deletes trees `moveTreesAside` moved once the install published, as the Fast-Path deletes the
@@ -4429,6 +4489,82 @@ function reifyIgnoresLinkedActualChildren(text) {
   );
 }
 
+// Whether `reify.js` `text` detaches every inert node right after it saves the lockfile, as npm 11
+// and later do (`// clean inert`). npm 10.9 keeps them in the tree reify returns. Read-only
+// feature check, like `reifyIgnoresLinkedActualChildren`.
+function reifyDetachesInert(text) {
+  if (typeof text !== 'string') {
+    return false;
+  }
+  const code = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
+  return /\n {4}await this\[_saveIdealTree\]\(options\)\n(?: {4}\/\/ clean inert\n)? {4}for \(const node of this\.idealTree\.inventory\.values\(\)\) \{\n {6}if \(node\.inert\) \{\n {8}node\.parent = null\n {6}\}\n {4}\}\n/.test(
+    code,
+  );
+}
+
+// Whether `reify.js` `text` trashes each optional node whose engine or platform this machine
+// doesn't match, with its optional set, and detaches the trash right after it saves the lockfile,
+// as npm 10.9 does in place of marking those nodes inert. Read-only feature check.
+function reifyTrashesSkippedOptional(text) {
+  if (typeof text !== 'string') {
+    return false;
+  }
+  const code = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
+  return (
+    /\n {6}if \(node\.optional\) \{\n {8}checkEngine\(node\.package, npmVersion, nodeVersion, false\)\n {8}checkPlatform\(node\.package, false, \{ cpu, os, libc \}\)\n {6}\}\n/.test(
+      code,
+    ) &&
+    /\n {4}await this\[_saveIdealTree\]\(options\)\n(?: {4}this\.#linkedActualForDiff = null\n)? {4}\/\/ clean up any trash that is still in the tree\n {4}for \(const path of this\[_trashList\]\) \{\n/.test(
+      code,
+    ) &&
+    /\n {6}const set = optionalSet\(node\)\n {6}for \(node of set\) \{\n/.test(code)
+  );
+}
+
+// Post-resolve Fast-Path Install: detaches from `tree` the nodes npm's reify leaves out of the
+// tree it returns, right after it saves the lockfile: npm 11 and later detach every inert node
+// (`reifyDetachesInert`). npm 10.9 trashes each optional node whose engine or platform this
+// machine doesn't match (`[_reifyNode]`), with its optional set, and detaches the trash
+// (`reifyTrashesSkippedOptional`). Neither is installed: the Fast-Path left them out too.
+// `reifySource` is `reify.js`, `arboristLib` Arborist's `lib`, and `options` the Arborist's.
+function postResolveDetachSkipped(tree, { reifySource, arboristLib, options, path }) {
+  if (reifyDetachesInert(reifySource)) {
+    for (const node of tree.inventory.values()) {
+      if (node.inert) {
+        node.parent = null;
+      }
+    }
+    return;
+  }
+  if (!reifyTrashesSkippedOptional(reifySource)) {
+    return;
+  }
+  const optionalSet = require(path.join(arboristLib, 'optional-set.js'));
+  const { checkEngine, checkPlatform } = require(
+    require.resolve('npm-install-checks', { paths: [path.join(arboristLib, 'arborist')] }),
+  );
+  const { npmVersion, nodeVersion, cpu, os, libc } = options;
+  const trash = new Set();
+  for (const node of tree.inventory.values()) {
+    if (!node.optional || node.isProjectRoot) {
+      continue;
+    }
+    try {
+      checkEngine(node.package, npmVersion, nodeVersion, false);
+      checkPlatform(node.package, false, { cpu, os, libc });
+    } catch {
+      for (const member of optionalSet(node)) {
+        trash.add(member);
+      }
+    }
+  }
+  for (const node of trash) {
+    if (node.root === tree) {
+      node.parent = null;
+    }
+  }
+}
+
 // `linked` as npm 10.9 (no `!this.options.global &&`) and npm 11 and later define it in `reify()`.
 const REIFY_LINKED_DEFINITION = new RegExp(
   String.raw`\n {4}const linked = (?:!this\.options\.global &&\s+)?` +
@@ -4762,6 +4898,376 @@ function canSkipLinkedLoadActual(arb, options = {}) {
 
 function isPlainJsonObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Post-resolve Fast-Path Install (#146): why it can't take this `Arborist.prototype.reify(options)`
+// call, checked before anything resolves, or `null`. It takes a bare local `npm install` only:
+// whatever else reify does there (saving `package.json` for named or removed packages, filtering
+// workspaces, printing each change of the diff) stays npm's. `env` is npm's environment, where
+// npm exports `npm_command` and each non-default config as `npm_config_<key>`.
+function postResolveOptionsDecline(arb, options = {}, env = process.env) {
+  if (!arb || typeof arb !== 'object' || typeof arb.path !== 'string' || arb.path === '') {
+    return 'no project path';
+  }
+  const base = isPlainJsonObject(arb.options) ? arb.options : {};
+  const call = isPlainJsonObject(options) ? options : {};
+  const opts = { ...base, ...call };
+  const named = (value) => (Array.isArray(value) ? value.length > 0 : Boolean(value));
+  if (env.npm_command !== 'install') {
+    return `npm ${env.npm_command || 'without a command'}`;
+  }
+  if (opts.global) {
+    return 'global install';
+  }
+  if (opts.dryRun) {
+    return 'dry run';
+  }
+  if (opts.packageLockOnly) {
+    return 'package-lock-only';
+  }
+  if (named(call.add)) {
+    return 'packages named on the command line';
+  }
+  if (named(call.rm)) {
+    return 'packages removed';
+  }
+  if (opts.update) {
+    return 'update';
+  }
+  if (opts.workspacesEnabled === false || named(opts.workspaces)) {
+    return 'workspace filter';
+  }
+  // `reify-output.js` prints each change's name and version with these.
+  if (opts.json || env.npm_config_json === 'true') {
+    return 'json output';
+  }
+  if (env.npm_config_long === 'true') {
+    return 'long output';
+  }
+  if (arb.actualTree) {
+    return 'actual tree already loaded';
+  }
+  return null;
+}
+
+// Post-resolve Fast-Path Install: why it can't install `tree`, the ideal tree Arborist resolved
+// for `arb`, or `null`. Each check is something reify would do with the tree that the Fast-Path
+// doesn't: save `package.json` (explicit requests, `npm update`), trash nodes, write
+// `npm-shrinkwrap.json`, record manifest extensions or patches (whose lockfile upgrade warns
+// when serialized), skip an optional dependency that failed to load (inert with everything only
+// it depends on), extract a package to read bundled dependencies the lockfile lacks
+// (`[_loadBundlesAndUpdateTrees]`), or run the root's `dependencies` scripts. The nodes inert
+// because this platform or engine can't install them go to the Fast-Path, which checks that its
+// plan leaves out the same ones (`postResolveTreeFacts`).
+function postResolveTreeDecline(arb, tree, { ignoreScripts = false } = {}) {
+  if (!tree || !tree.inventory || !tree.meta || !tree.package) {
+    return 'no ideal tree';
+  }
+  if (arb.explicitRequests && arb.explicitRequests.size > 0) {
+    return 'explicit requests';
+  }
+  for (const name of ['resolvedAdd', 'updateNames']) {
+    const list = arb[Symbol.for(name)];
+    if (Array.isArray(list) && list.length > 0) {
+      return name;
+    }
+  }
+  if (arb[Symbol.for('updateAll')]) {
+    return 'updateAll';
+  }
+  const trash = arb[Symbol.for('trashList')];
+  if (trash && trash.size > 0) {
+    return 'trash list';
+  }
+  const { meta } = tree;
+  if (typeof meta.filename !== 'string' || !/(^|[\\/])package-lock\.json$/.test(meta.filename)) {
+    return `lockfile ${meta.filename}`;
+  }
+  if (meta.packageExtensionsHash || meta.npmExtensionHash) {
+    return 'manifest extensions';
+  }
+  const scripts = isPlainJsonObject(tree.package.scripts) ? tree.package.scripts : {};
+  if (
+    !ignoreScripts &&
+    ['predependencies', 'dependencies', 'postdependencies'].some((event) =>
+      Object.hasOwn(scripts, event),
+    )
+  ) {
+    return 'root dependencies scripts';
+  }
+  for (const node of tree.inventory.values()) {
+    // `[_pruneFailedOptional]` keeps an optional node whose manifest failed to load, with its
+    // `errors`, and makes it inert: its lockfile entry is no package the Fast-Path can install.
+    if (Array.isArray(node.errors) && node.errors.length > 0) {
+      return `failed to load ${node.location}`;
+    }
+    if (node.patched || node.packageExtensionsApplied || node.npmExtensionApplied) {
+      return `extended ${node.location}`;
+    }
+    const bundled = node.package && node.package.bundleDependencies;
+    if (!node.isProjectRoot && bundled && bundled.length) {
+      let loaded = false;
+      for (const child of node.children.values()) {
+        if (child.inBundle) {
+          loaded = true;
+          break;
+        }
+      }
+      if (!loaded) {
+        return `bundled dependencies of ${node.location}`;
+      }
+    }
+  }
+  return null;
+}
+
+// Post-resolve Fast-Path Install: what the `fast-path` run learns about `tree` beyond the
+// lockfile, by lockfile location. `inert` lists the nodes reify skips, which the run's plan must
+// leave out too. Under `install-strategy=linked`, `manifestIntegrity` maps each node whose
+// manifest carries `_integrity` (Arborist resolved it from a packument rather than loading it
+// from the lockfile) to it: `#saveLinkedHiddenLockfile` records a store package's `integrity`
+// only from there. `depOrder` (also `linked` only, and only when not empty) maps each node whose
+// dependency maps are in another key order than the lockfile saves them (a packument's manifest
+// keeps its publisher's order) to that order (`postResolveDepOrder`).
+function postResolveTreeFacts(tree, { linked = false } = {}) {
+  const inert = [];
+  const manifestIntegrity = {};
+  const depOrder = {};
+  const compareKeys = linked ? lockfileKeyCompare(tree) : null;
+  for (const node of tree.inventory.values()) {
+    if (node === tree || node.isProjectRoot) {
+      continue;
+    }
+    const location = node.location.replace(/\\/g, '/');
+    if (node.inert) {
+      inert.push(location);
+    }
+    const integrity = !node.isLink && node.package && node.package._integrity;
+    if (linked && typeof integrity === 'string' && integrity) {
+      manifestIntegrity[location] = integrity;
+    }
+    const order = linked && !node.isLink && !node.isWorkspace && postResolveDepOrder(node, compareKeys);
+    if (order) {
+      depOrder[location] = order;
+    }
+  }
+  if (!linked) {
+    return { inert };
+  }
+  return Object.keys(depOrder).length > 0
+    ? { manifestIntegrity, inert, depOrder }
+    : { manifestIntegrity, inert };
+}
+
+// The dependency maps of a node whose `edgesOut` order the store key of an
+// `install-strategy=linked` package follows (`isolated-reifier.js` `getKey` walks them depth
+// first, visiting each package once).
+const POST_RESOLVE_DEP_ORDER_FIELDS = [
+  'dependencies',
+  'optionalDependencies',
+  'peerDependencies',
+  'peerDependenciesMeta',
+];
+
+// How `json-stringify-nice` orders the keys of an object in the lockfile `tree.meta` saves: the
+// `Shrinkwrap.keyOrder` keys first, in that order, then the rest by `localeCompare(b, 'en')`.
+// The dependency maps hold values of one kind, so the object-or-not grouping never applies.
+function lockfileKeyCompare(tree) {
+  const Shrinkwrap = tree && tree.meta && tree.meta.constructor;
+  const prefKeys = Shrinkwrap && Array.isArray(Shrinkwrap.keyOrder) ? Shrinkwrap.keyOrder : [];
+  const collator = new Intl.Collator('en');
+  return (a, b) => {
+    const ia = prefKeys.indexOf(a);
+    const ib = prefKeys.indexOf(b);
+    if (ia !== -1 || ib !== -1) {
+      return ia === -1 ? 1 : ib === -1 ? -1 : ia - ib;
+    }
+    return collator.compare(a, b);
+  };
+}
+
+// The key order of `node.package`'s dependency maps when any of them differs from the order the
+// lockfile saves (`compareKeys`), or `null`. Arborist builds a node it loads from the lockfile
+// from the saved, sorted maps, and keeps the manifest's own order for a node it resolves from a
+// packument (`form-data@4.0.7` lists `hasown` before `asynckit`).
+function postResolveDepOrder(node, compareKeys) {
+  const pkg = node && node.package;
+  if (!isPlainJsonObject(pkg)) {
+    return null;
+  }
+  let differs = false;
+  const order = {};
+  for (const field of POST_RESOLVE_DEP_ORDER_FIELDS) {
+    const map = pkg[field];
+    if (!isPlainJsonObject(map)) {
+      continue;
+    }
+    const keys = Object.keys(map);
+    if (keys.length === 0) {
+      continue;
+    }
+    order[field] = keys;
+    for (let i = 1; i < keys.length && !differs; i++) {
+      differs = compareKeys(keys[i - 1], keys[i]) > 0;
+    }
+  }
+  return differs ? order : null;
+}
+
+// Post-resolve Fast-Path Install declined after it started the quick audit of `tree` (`audit`,
+// from `AuditReport.load`): reify's `[_submitQuickAudit]` audits that same tree with the same
+// options next (`this.idealTree`, or under `install-strategy=linked` the tree it keeps for the
+// audit), so its next `AuditReport.load` of `tree` returns `audit` instead of auditing again. A
+// workspace filter (`options.filterSet`) would audit less, but the post-resolve Fast-Path never
+// takes one.
+function handOffQuickAudit(AuditReport, tree, audit) {
+  const load = AuditReport.load;
+  AuditReport.load = function loadOnce(auditTree, options) {
+    if (auditTree !== tree || (options && options.filterSet)) {
+      return load.apply(this, arguments);
+    }
+    AuditReport.load = load;
+    return audit;
+  };
+}
+
+// Post-resolve Fast-Path Install, `hoisted`: reify's `[_build]` links the bins of every package it
+// adds or replaces, and `bin-links` normalizes each one's `node.package.bin` in place
+// (`link-bins.js`), which the lockfile Arborist saves then records. The Fast-Path linked the
+// same packages (`result.diff`), so their nodes get the same normalization before
+// `tree.meta.save()`. Under `install-strategy=linked`, npm links copies of the nodes, and the
+// lockfile keeps every `bin` as it is. `normalize` is `npm-normalize-package-bin`.
+function postResolveNormalizeBins(result, tree, normalize) {
+  const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
+  for (const key of ['added', 'changed']) {
+    const locations = Array.isArray(lists[key]) ? lists[key] : [];
+    for (const location of locations) {
+      const node = typeof location === 'string' ? tree.inventory.get(location) : null;
+      // `rebuild.js` queues a node whose package has a `bin`, and `bin-links` links nothing
+      // (and changes nothing) for a top node.
+      if (!node || node.isLink || node.isTop || !node.package || !node.package.bin) {
+        continue;
+      }
+      normalize(node.package);
+    }
+  }
+}
+
+// Post-resolve Fast-Path Install: the hook's side of the run's publication grant, which works
+// like the prefetch session's. The run asks before it first changes `node_modules`
+// (`{"notice":"publishing"}`) and waits for the answer. `ask()` grants (`grant()`) unless the run
+// was withdrawn: it clears the timer first, so from then on nothing ends the run. `withdraw()`
+// (or the timeout, through `refuse()`) ends a run that hasn't been granted, which then can't
+// have changed anything. Each returns whether the run is granted (`ask`) or withdrawn.
+function postResolveGrant({ timeout, grant, refuse, timers = { setTimeout, clearTimeout } }) {
+  let granted = false;
+  let withdrawn = false;
+  let timedOut = false;
+  const timer = timers.setTimeout(() => {
+    timedOut = true;
+    if (!granted && !withdrawn) {
+      withdrawn = true;
+      refuse();
+    }
+  }, timeout);
+  return {
+    get granted() {
+      return granted;
+    },
+    get timedOut() {
+      return timedOut;
+    },
+    ask() {
+      if (!granted && !withdrawn) {
+        timers.clearTimeout(timer);
+        granted = true;
+        grant();
+      }
+      return granted;
+    },
+    withdraw() {
+      timers.clearTimeout(timer);
+      if (!granted) {
+        withdrawn = true;
+      }
+      return withdrawn;
+    },
+  };
+}
+
+// Post-resolve Fast-Path Install: the diff npm's `reify-output.js` (and the install UI) reads
+// after reify, built from the locations the `fast-path` answer `result` lists as added, changed
+// and removed, so npm counts exactly the answer's `added`, `changed` and `removed`. Each added or
+// changed entry's `ideal` is the node of `tree` (now npm's actual tree) at that location. A
+// linked store package (`node_modules/.store/<name>@<version>-<hash>/node_modules/<name>`) maps to
+// a node of the same package in `tree`, which npm 11 and 12 both count.
+function postResolveDiff(result, tree) {
+  const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
+  const list = (key) =>
+    Array.isArray(lists[key]) ? lists[key].filter((loc) => typeof loc === 'string') : [];
+  const nameOf = (loc) => {
+    const at = loc.lastIndexOf('node_modules/');
+    return at === -1 ? loc : loc.slice(at + 'node_modules/'.length);
+  };
+  let byName = null;
+  const nodeFor = (loc) => {
+    const node = tree.inventory.get(loc);
+    if (node) {
+      return node;
+    }
+    const name = nameOf(loc);
+    if (!byName) {
+      byName = new Map();
+      for (const candidate of tree.inventory.values()) {
+        if (!candidate.isProjectRoot && !candidate.isLink && candidate.packageName) {
+          const same = byName.get(candidate.packageName);
+          if (same) {
+            same.push(candidate);
+          } else {
+            byName.set(candidate.packageName, [candidate]);
+          }
+        }
+      }
+    }
+    const store = /(?:^|\/)node_modules\/\.store\/([^/]+)\/node_modules\//.exec(loc);
+    const key = store ? store[1] : '';
+    const same = byName.get(name) || [];
+    const exact = same.find((candidate) => key.startsWith(`${name}@${candidate.version}-`));
+    return (
+      exact ||
+      same[0] || {
+        name,
+        packageName: name,
+        location: loc,
+        path: `${tree.path}/${loc}`,
+        isLink: false,
+        isInStore: true,
+        package: {},
+      }
+    );
+  };
+  const left = (loc) => ({
+    name: nameOf(loc),
+    location: loc,
+    path: `${tree.path}/${loc}`,
+    package: {},
+  });
+  const entry = (action, ideal, actual) => ({ action, ideal, actual, children: [] });
+  const children = [
+    ...list('added').map((loc) => entry('ADD', nodeFor(loc), null)),
+    ...list('changed').map((loc) => entry('CHANGE', nodeFor(loc), left(loc))),
+    ...list('removed').map((loc) => entry('REMOVE', null, left(loc))),
+  ];
+  return {
+    action: null,
+    ideal: tree,
+    actual: tree,
+    children,
+    leaves: children.slice(),
+    unchanged: [],
+    removed: children.filter((d) => d.action === 'REMOVE').map((d) => d.actual),
+    filterSet: new Set(),
+  };
 }
 
 // A `resolved` that is already a normalized relative path: `/`-separated segments that are not
@@ -6221,15 +6727,28 @@ function startResolutionPrefetch(ctx, arb, options) {
       return;
     }
     const abort = new AbortController();
+    // Settles once the Package Store lookup is done: the tarball is stored, or downloading.
+    let looked;
+    const lookup = new Promise((resolve) => {
+      looked = resolve;
+    });
     const task = (async () => {
-      const worker = ctx.ensureClient(opts);
-      const found = await worker.request({ op: 'ingest-cached', integrity: job.integrity });
-      if (!found || !found.ok) {
-        throw new Error(found ? found.error : 'worker unavailable');
-      }
-      if (found.ingested === 'present' || found.ingested === 'cacache') {
-        tally.stored += 1;
-        return;
+      let worker;
+      try {
+        worker = ctx.ensureClient(opts);
+        const found = await worker.request({ op: 'ingest-cached', integrity: job.integrity });
+        if (!found || !found.ok) {
+          throw new Error(found ? found.error : 'worker unavailable');
+        }
+        if (found.ingested === 'present' || found.ingested === 'cacache') {
+          tally.stored += 1;
+          return;
+        }
+        if (ctx.downloading) {
+          ctx.downloading.add(job.integrity);
+        }
+      } finally {
+        looked();
       }
       const how = await downloadIntoStore({
         spawn: ctx.spawn,
@@ -6264,10 +6783,19 @@ function startResolutionPrefetch(ctx, arb, options) {
         if (ctx.inflight.get(job.integrity) === done) {
           ctx.inflight.delete(job.integrity);
         }
+        if (ctx.lookups && ctx.lookups.get(job.integrity) === lookup) {
+          ctx.lookups.delete(job.integrity);
+        }
+        if (ctx.downloading) {
+          ctx.downloading.delete(job.integrity);
+        }
         pump();
       });
     running.set(job.integrity, abort);
     ctx.inflight.set(job.integrity, done);
+    if (ctx.lookups) {
+      ctx.lookups.set(job.integrity, lookup);
+    }
   }
 
   // Settles once the lockfile's tarballs are queued (or there is no lockfile). With a complete
@@ -8159,6 +8687,7 @@ function installExtractHook(
   npmVersion,
   probedSources = new Map(),
   startedAt = Date.now(),
+  postResolve = null,
 ) {
   const packumentIndex = installPackumentIndexHook(fs, path, npmDir);
   let pacote;
@@ -8207,6 +8736,12 @@ function installExtractHook(
   // the SHA-512s it put into the Package Store in this run.
   const resolveInflight = new Map();
   const resolvePrefetched = new Set();
+  // The SHA-512s of the tarballs among `resolveInflight` that are downloading, not just being
+  // looked up in the Package Store.
+  const resolveDownloading = new Set();
+  // The Package Store lookup of each tarball in `resolveInflight`, settled once it is stored or
+  // downloading.
+  const resolveLookups = new Map();
   const gitCacheEnabled = process.env.NPM_REFLINK_GIT_CACHE !== '0';
   const clonedSpecs = new WeakSet();
   const clonesTracked = gitCacheEnabled && trackGitClones(path, pacotePath, clonedSpecs);
@@ -8599,6 +9134,397 @@ function installExtractHook(
       proto.loadActual = wrappedLoadActual;
     }
 
+    // `reify.js` of this npm, read once, or `null` when it can't be read.
+    let reifySource;
+    const readReifySource = () => {
+      if (reifySource === undefined) {
+        try {
+          reifySource = fs.readFileSync(path.join(arboristLib, 'arborist', 'reify.js'), 'utf8');
+        } catch {
+          reifySource = null;
+        }
+      }
+      return reifySource;
+    };
+
+    // Post-resolve Fast-Path Install (#146). The hook's first `fast-path` run fell back only
+    // because this `npm install`'s lockfile is missing or out of sync (`postResolve`). Arborist
+    // resolves the ideal tree as reify would, then `npm-reflink fast-path
+    // --resolved-lockfile-stdin` installs the lockfile Arborist is about to save, in place or
+    // fresh, hoisted or linked. Arborist then saves that lockfile itself, and npm prints its
+    // summary from the diff the run reports. Every decline comes before `node_modules` or the
+    // lockfile changes, and reify carries on with the ideal tree already resolved. Resolves to
+    // npm's actual tree once installed, or `null` when reify must install.
+    let postResolveTried = !postResolve;
+    const tryPostResolve = async (arb, options) => {
+      if (postResolveTried) {
+        return null;
+      }
+      // Only the install's own reify, once.
+      postResolveTried = true;
+      const decline = (why) => {
+        debugLog(`post-resolve fast-path: fallback: ${why}`);
+        return null;
+      };
+      const early = postResolveOptionsDecline(arb, options);
+      if (early) {
+        return decline(early);
+      }
+      const opts = { ...arb.options, ...options };
+      const linked = opts.installStrategy === 'linked';
+      // npm 11 and later audit the tree Arborist resolved (not the isolated one) and don't warn
+      // that `linked` is experimental, as npm 10 does.
+      if (linked && !(readReifySource() || '').includes('#linkedIdealForAudit')) {
+        return decline("this npm's linked reify");
+      }
+      // reify replaces a `node_modules` that isn't a folder before it resolves.
+      let fresh = false;
+      try {
+        if (!fs.lstatSync(path.join(arb.path, 'node_modules')).isDirectory()) {
+          return decline('node_modules is not a folder');
+        }
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') {
+          return decline(`node_modules: ${err && err.message}`);
+        }
+        fresh = true;
+      }
+
+      // A Hidden Lockfile only npm's loader reads (it may throw, as `EMISSINGTARGET`, or ignore
+      // it) leaves the whole reify to npm, before anything resolves: `buildIdealTree` keeps the
+      // tree it resolved on `arb` even when it then throws (`EBADPLATFORM` for the root, say), and
+      // reify would install that tree instead of failing.
+      const hiddenText = await readHiddenLockfile(fs, path, arb.path);
+      if (hiddenText === null || !hiddenLockfileLoadsCleanly(hiddenText, arb.path, path)) {
+        return decline("Hidden Lockfile needs npm's loader");
+      }
+      // reify's `[_loadTrees]` would fail the same way: npm's `loadActual` reads this Hidden
+      // Lockfile without throwing.
+      const tree = await arb.buildIdealTree({ ...options, complete: false });
+      // Everything before the run changes nothing, so anything unexpected declines.
+      const why_ = (why) => ({ why });
+      const prepare = async () => {
+        const why = postResolveTreeDecline(arb, tree, { ignoreScripts: Boolean(opts.ignoreScripts) });
+        if (why) {
+          return why_(why);
+        }
+        // The tarballs Resolution Prefetch is still looking up in the Package Store (a moment
+        // each) or downloading. Without a tree, reify extracts each download as soon as it
+        // arrives, while the Fast-Path would wait for the last one before it materializes the
+        // whole tree, so a fresh install with downloads left is npm's. Over an existing tree, the
+        // Fast-Path waits for them and replaces only what changed.
+        const lookups = [];
+        for (const node of tree.inventory.values()) {
+          const sha512 = pickSha512(node.integrity);
+          const lookup = sha512 && resolveLookups.get(sha512);
+          if (lookup) {
+            lookups.push(lookup);
+          }
+        }
+        await Promise.all(lookups);
+        const downloads = [];
+        for (const node of tree.inventory.values()) {
+          const sha512 = pickSha512(node.integrity);
+          if (sha512 && resolveDownloading.has(sha512)) {
+            if (fresh) {
+              return why_(`no node_modules and still downloading ${node.location}`);
+            }
+            downloads.push(resolveInflight.get(sha512));
+          }
+        }
+        if (downloads.length > 0) {
+          debugLog(`post-resolve fast-path: waiting for ${downloads.length} downloads`);
+          await Promise.all(downloads);
+        }
+
+        // The lockfile as reify's `[_saveIdealTree]` saves it.
+        let format = tree.package[Symbol.for('indent')];
+        if (format === undefined) {
+          format = '  ';
+        }
+        const saveFormat =
+          arb.options.formatPackageLock && format ? format : arb.options.formatPackageLock;
+        let lockText;
+        try {
+          lockText = tree.meta.toString({ format: saveFormat });
+        } catch (err) {
+          return why_(`lockfile: ${err && err.message}`);
+        }
+        const facts = postResolveTreeFacts(tree, { linked });
+        lockText += `\0${JSON.stringify(facts)}`;
+        // What `bin-links` normalizes each `hoisted` package it links with
+        // (`postResolveNormalizeBins`).
+        let normalizeBin = null;
+        if (!linked && opts.binLinks !== false) {
+          try {
+            const binLinksDir = path.dirname(require.resolve('bin-links', { paths: [npmDir] }));
+            normalizeBin = require(
+              require.resolve('npm-normalize-package-bin', { paths: [binLinksDir] }),
+            );
+          } catch (err) {
+            return why_(`bin-links: ${err && err.message}`);
+          }
+        }
+        // reify's `[_submitQuickAudit]` audits the resolved tree while it installs.
+        let audit = null;
+        if (arb.options.audit !== false) {
+          try {
+            const AuditReport = require(path.join(arboristLib, 'audit-report.js'));
+            audit = AuditReport.load(tree, { ...arb.options });
+            audit.catch(() => {});
+          } catch (err) {
+            return why_(`audit: ${err && err.message}`);
+          }
+        }
+        return { lockText, saveFormat, audit, normalizeBin };
+      };
+      let prepared;
+      try {
+        prepared = await prepare();
+      } catch (err) {
+        return decline(`unexpected error (${err && err.message})`);
+      }
+      if (prepared.why) {
+        return decline(prepared.why);
+      }
+      const { lockText, saveFormat, audit, normalizeBin } = prepared;
+      // reify audits the same tree again (`[_submitQuickAudit]`) once the run declines: it gets
+      // the audit already under way instead of sending the request twice.
+      const declineAfterAudit = (why) => {
+        if (audit) {
+          handOffQuickAudit(require(path.join(arboristLib, 'audit-report.js')), tree, audit);
+        }
+        return decline(why);
+      };
+      const answer = await runPostResolve(lockText);
+      if (answer.unsettled) {
+        // The run began replacing packages and stopped without restoring them, so reify can't
+        // start from the tree it loaded: the install fails instead.
+        const err = new Error(
+          `npm-reflink: the Fast-Path Install stopped while it updated node_modules (${answer.unsettled}). Run the install again.`,
+        );
+        err.code = 'ENPMREFLINK';
+        throw err;
+      }
+      if (answer.error) {
+        return declineAfterAudit(answer.error);
+      }
+      const result = answer.result;
+      if (result.status !== 'done' && result.status !== 'noop') {
+        return declineAfterAudit(`status=${result.status} reason=${result.reason || 'unknown'}`);
+      }
+      const count = (n) => (typeof n === 'number' && n >= 0 ? n : 0);
+      debugLog(
+        `post-resolve fast-path: status=${result.status} added=${count(result.added)} changed=${count(result.changed)} removed=${count(result.removed)}`,
+      );
+      postResolveInstalled = true;
+
+      // What reify logs extracting deprecated packages.
+      if (resultDeprecations(result).length > 0) {
+        const { log } = require(require.resolve('proc-log', { paths: [npmDir] }));
+        for (const { id, message } of resultDeprecations(result)) {
+          log.warn('deprecated', `${id}: ${message}`);
+        }
+      }
+      if (normalizeBin) {
+        postResolveNormalizeBins(result, tree, normalizeBin);
+      }
+      // reify's `[_saveIdealTree]`, with no package named, removed or updated: only the lockfile.
+      const usePackageLock =
+        typeof arb[Symbol.for('usePackageLock')] === 'boolean'
+          ? arb[Symbol.for('usePackageLock')]
+          : arb.options.usePackageLock;
+      if (options.save !== false && usePackageLock) {
+        await tree.meta.save({ format: saveFormat });
+      }
+      arb.diff = postResolveDiff(result, tree);
+      // As reify then does, so the install's funding count leaves the skipped nodes out.
+      postResolveDetachSkipped(tree, {
+        reifySource: readReifySource(),
+        arboristLib,
+        options: arb.options,
+        path,
+      });
+      arb.actualTree = tree;
+      arb.idealTree = null;
+      arb.auditReport = audit ? await audit : null;
+      return arb.actualTree;
+    };
+
+    // Runs `npm-reflink fast-path` on the resolved lockfile `input`: `{ result }` with its answer,
+    // `{ error }` when reify must install (the run changed nothing in `node_modules`, or put back
+    // what it changed), or `{ unsettled }` when the run may have left `node_modules` part updated.
+    // The hook writes `input` as its byte length on a line of its own and then the bytes, and
+    // keeps `stdin` open. Before the run first changes `node_modules`, it writes
+    // `{"notice":"publishing"}` on a line of its own and waits for the hook's `{"publish":true}`
+    // (`postResolveGrant`); after an error, `{"notice":"rolledBack"}` once it put everything back.
+    // Once the hook grants, it never ends the run. A timeout before that closes `stdin`, so a run
+    // waiting for the grant ends without changing anything, and sends `SIGTERM` to one still at
+    // work a moment later. npm's event loop keeps running meanwhile, so the audit proceeds. The
+    // run announces each staging tree before it creates it (`{"notice":"staging"}`, named with
+    // `--staging-tag`), so once a run that never published has exited, the hook removes the ones
+    // a signal or a crash left behind before reify installs.
+    const runPostResolve = (input) =>
+      new Promise((resolve) => {
+        const debug = isDebugEnabled();
+        const spawnedAt = Date.now();
+        let settled = false;
+        const finish = (answer) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (debug) {
+            const status =
+              answer.result && typeof answer.result.status === 'string'
+                ? answer.result.status
+                : answer.unsettled
+                  ? 'unsettled'
+                  : 'error';
+            debugLog(`timeline fast-path start=${spawnedAt} end=${Date.now()} status=${status}`);
+          }
+          resolve(answer);
+        };
+        let publishing = false;
+        let rolledBack = false;
+        // A run that ends without an answer declines, unless it began publishing and didn't put
+        // everything back.
+        const fail = (why) => {
+          if (publishing && !rolledBack) {
+            finish({ unsettled: why });
+          } else {
+            finish({ error: rolledBack ? `${why}, rolled back` : why });
+          }
+        };
+        const stagingTag = require('node:crypto').randomBytes(16).toString('hex');
+        const args = postResolve.args.slice();
+        const sep = args.indexOf('--');
+        args.splice(sep === -1 ? args.length : sep, 0, '--staging-tag', stagingTag);
+        // The staging trees the run announced, as absolute paths.
+        const announced = new Set();
+        let child;
+        try {
+          child = spawn(bin, args, {
+            stdio: ['pipe', 'pipe', debug ? 'inherit' : 'ignore'],
+            windowsHide: true,
+          });
+        } catch (err) {
+          finish({ error: `spawn error (${err && (err.code || err.message)})` });
+          return;
+        }
+        let answerText = '';
+        let partial = '';
+        let size = 0;
+        let overflow = false;
+        let killer = null;
+        // Ends a run the hook never granted: closing `stdin` refuses the grant it waits for or
+        // will ask for, and `SIGTERM` stops one that never asks.
+        const end = () => {
+          child.stdin.end();
+          if (!killer) {
+            killer = setTimeout(() => child.kill('SIGTERM'), 1000);
+          }
+        };
+        const gate = postResolveGrant({
+          timeout: postResolve.timeout,
+          grant: () => {
+            publishing = true;
+            child.stdin.end('{"publish":true}\n');
+          },
+          refuse: end,
+        });
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => {
+          size += chunk.length;
+          if (size > 64 * 1024 * 1024) {
+            if (!overflow && gate.withdraw()) {
+              end();
+            }
+            overflow = true;
+            return;
+          }
+          const lines = (partial + chunk).split('\n');
+          partial = lines.pop();
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (trimmed === '{"notice":"publishing"}') {
+              gate.ask();
+            } else if (trimmed === '{"notice":"rolledBack"}') {
+              rolledBack = true;
+            } else if (trimmed.startsWith('{"notice":"staging"')) {
+              let notice = null;
+              try {
+                notice = JSON.parse(trimmed);
+              } catch {
+                // Not a notice: ignored like any other stray line.
+              }
+              const abs =
+                notice && notice.notice === 'staging'
+                  ? ownedStagingPath(path, postResolve.cwd, notice.path, child.pid, stagingTag)
+                  : null;
+              if (abs) {
+                announced.add(abs);
+              } else {
+                debugLog(
+                  `post-resolve fast-path: ignored a staging notice ${JSON.stringify(trimmed)}`,
+                );
+              }
+            } else {
+              answerText += `${line}\n`;
+            }
+          }
+        });
+        const stop = () => {
+          gate.withdraw();
+          clearTimeout(killer);
+          child.stdin.destroy();
+        };
+        child.on('error', (err) => {
+          stop();
+          fail(`spawn error (${err && (err.code || err.message)})`);
+        });
+        child.on('close', (code, signal) => {
+          stop();
+          // The run has exited: what it announced and left is no longer being written to.
+          if (!publishing && announced.size > 0) {
+            reclaimStaging(fs, path, announced, bin, 'post-resolve fast-path');
+          }
+          if (overflow) {
+            fail('fast-path answer too large');
+          } else if (gate.timedOut && (signal || code !== 0)) {
+            fail(`fast-path timed out after ${postResolve.timeout} ms`);
+          } else if (signal) {
+            fail(`terminated by signal ${signal}`);
+          } else if (code !== 0) {
+            fail(`fast-path exited with status ${code}`);
+          } else {
+            let parsed;
+            try {
+              parsed = JSON.parse((answerText + partial).trim());
+            } catch (err) {
+              fail(`invalid JSON (${err && err.message})`);
+              return;
+            }
+            if (!parsed || typeof parsed !== 'object') {
+              fail('non-object JSON response');
+            } else if (
+              publishing &&
+              !rolledBack &&
+              parsed.status !== 'done' &&
+              parsed.status !== 'noop'
+            ) {
+              fail(`status=${parsed.status} after it began publishing`);
+            } else {
+              finish({ result: parsed });
+            }
+          }
+        });
+        // The run may answer before it reads everything.
+        child.stdin.on('error', () => {});
+        child.stdin.write(`${Buffer.byteLength(input)}\n`);
+        child.stdin.write(input);
+      });
+
     const wrappedReify = async function npmReflinkReify(options = {}) {
       try {
         const opts = { ...this.options, ...options };
@@ -8611,6 +9537,10 @@ function installExtractHook(
         debugLog(`isolate-tree before reify failed: ${err && err.message}`);
       }
       extractedIntegrity.clear();
+      const installed = await tryPostResolve(this, options);
+      if (installed) {
+        return installed;
+      }
       let skippedLinkedActual = false;
       if (
         arboristLib &&
@@ -8703,6 +9633,8 @@ function installExtractHook(
               bin,
               inflight: resolveInflight,
               prefetched: resolvePrefetched,
+              downloading: resolveDownloading,
+              lookups: resolveLookups,
             },
             this,
             options,
@@ -9639,8 +10571,9 @@ function installExtractHook(
     const ui = progressWanted(npmDir, process.argv.slice(2))
       ? createInstallProgress(startedAt)
       : null;
-    // npm installs from here, with the Extract Hook and npm-reflink's install UI.
-    const installWithNpm = (note, probedSources) => {
+    // npm installs from here, with the Extract Hook and npm-reflink's install UI. `postResolve`,
+    // when set, arms the post-resolve Fast-Path Install (see `patchArboristReify`).
+    const installWithNpm = (note, probedSources, postResolve = null) => {
       const stats = installExtractHook(
         fs,
         path,
@@ -9649,6 +10582,7 @@ function installExtractHook(
         npmVersion,
         probedSources,
         startedAt,
+        postResolve,
       );
       installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt });
       followNpmProgress(fs, path, npmDir, note);
@@ -9793,12 +10727,27 @@ function installExtractHook(
     // Hosted Git sources the Fast-Path learned from the host, for the Extract Hook to reuse.
     const probedSources = new Map();
     // npm reifies normally from here on; the Extract Hook still serves its tarball extraction.
-    const fallBackToNpm = (reason) => {
+    const fallBackToNpm = (reason, postResolve = null) => {
       debugLog(`fallback: ${reason}`);
       if (debug) {
         debugLog(`timeline fallback=${Date.now()}`);
       }
-      installWithNpm(fallbackNote(reason), probedSources);
+      installWithNpm(fallbackNote(reason), probedSources, postResolve);
+    };
+
+    // The `fast-path` arguments of a post-resolve run, when the first run says resolving the tree
+    // may let the Fast-Path install it. npm runs the root's lifecycle scripts itself then.
+    const postResolveRun = (answer) => {
+      if (!answer.postResolve || process.env.NPM_REFLINK_POST_RESOLVE === '0') {
+        if (answer.postResolve) {
+          debugLog('post-resolve fast-path: off (NPM_REFLINK_POST_RESOLVE=0)');
+        }
+        return null;
+      }
+      const args = fpArgs.filter((arg) => arg !== '--fallback-on-root-scripts');
+      const sep = args.indexOf('--');
+      args.splice(sep === -1 ? args.length : sep, 0, '--resolved-lockfile-stdin');
+      return { args, timeout, cwd };
     };
 
     // Under NPM_REFLINK_DEBUG=1 the binary also lists every reason it found, grouped. A single
@@ -9895,43 +10844,12 @@ function installExtractHook(
         withdrawn = true;
         child.kill('SIGTERM');
       };
-      // The absolute path of a staging tree the run announced as `rel` (relative to `cwd`), or
-      // `null` unless it is a plain path under `cwd` named with this run's PID and `stagingTag`
-      // (`<name>.npm-reflink-tmp-<pid>-<tag>`, with an optional `-<n>`).
-      const ownedStagingPath = (rel) => {
-        if (typeof rel !== 'string' || rel.length === 0 || rel.length > 4096) {
-          return null;
-        }
-        const parts = rel.split('/');
-        const plain = (part) =>
-          part !== '' &&
-          part !== '.' &&
-          part !== '..' &&
-          !/[\\\0]/.test(part) &&
-          !(process.platform === 'win32' && part.includes(':'));
-        if (!parts.every(plain)) {
-          return null;
-        }
-        const name = parts[parts.length - 1];
-        const marker = `.npm-reflink-tmp-${child.pid}-${stagingTag}`;
-        const at = name.indexOf(marker);
-        if (at <= 0 || !/^(?:-[0-9]+)?$/.test(name.slice(at + marker.length))) {
-          return null;
-        }
-        const root = path.resolve(cwd);
-        const abs = path.resolve(root, ...parts);
-        const back = path.relative(root, abs);
-        if (!back || back === '..' || back.startsWith('..' + path.sep) || path.isAbsolute(back)) {
-          return null;
-        }
-        return abs;
-      };
       const onNotice = (notice) => {
         if (!stagingTag || !child) {
           return;
         }
         if (notice.notice === 'staging') {
-          const abs = ownedStagingPath(notice.path);
+          const abs = ownedStagingPath(path, cwd, notice.path, child.pid, stagingTag);
           if (abs) {
             announced.add(abs);
           } else {
@@ -10121,22 +11039,7 @@ function installExtractHook(
           if (!child || !exit || granted || announced.size === 0) {
             return 0;
           }
-          const left = [];
-          for (const abs of announced) {
-            try {
-              if (fs.lstatSync(abs).isDirectory()) {
-                left.push({ aside: abs, record: null });
-              }
-            } catch {
-              // Gone: the run removed or parked it.
-            }
-          }
-          announced.clear();
-          if (left.length > 0) {
-            debugLog(`prefetch session: removing ${left.length} staging trees the run left behind`);
-            discardTrees(fs, path, left, bin);
-          }
-          return left.length;
+          return reclaimStaging(fs, path, announced, bin, 'prefetch session');
         },
       };
     };
@@ -10908,7 +11811,10 @@ function installExtractHook(
       return;
     }
     if (result.status !== 'done' && result.status !== 'noop') {
-      fallBackToNpm(`status=${result.status} reason=${result.reason || 'unknown'}`);
+      fallBackToNpm(
+        `status=${result.status} reason=${result.reason || 'unknown'}`,
+        postResolveRun(result),
+      );
       reportReasons(result);
       return;
     }
@@ -11542,7 +12448,16 @@ module.exports = {
   patchIsolatedReifierSource,
   GETKEY_TEXTS,
   reifyIgnoresLinkedActualChildren,
+  reifyDetachesInert,
+  reifyTrashesSkippedOptional,
   canSkipLinkedLoadActual,
+  postResolveOptionsDecline,
+  postResolveTreeDecline,
+  postResolveDiff,
+  postResolveGrant,
+  postResolveTreeFacts,
+  postResolveNormalizeBins,
+  handOffQuickAudit,
   hiddenLockfileLoadsCleanly,
   readHiddenLockfile,
   patchNpmDisplaySource,

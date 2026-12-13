@@ -9,7 +9,10 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -86,6 +89,20 @@ pub const ROOT_LIFECYCLE_SCRIPT_REASON: &str = "root-lifecycle-script";
 /// private lifecycle API `hook.cjs` loads) and at least one dependency or workspace lifecycle
 /// script would run (or npm 12+ unreviewed-script reporting is required).
 pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
+
+/// Reason string returned when a post-resolve Fast-Path Install (see
+/// [`FastPathOptions::resolved_lockfile`]) would have to run a dependency or workspace lifecycle
+/// script, or link bins between scripts: Arborist's reify runs them instead.
+pub const POST_RESOLVE_SCRIPTS_REASON: &str = "post-resolve-scripts";
+
+/// Reason string returned when a post-resolve Fast-Path Install finds that npm would rewrite the
+/// lockfile Arborist resolved beyond the `bin` of the packages it links (for example in another
+/// format), so the Fast-Path can't prove it installs the tree Arborist saves.
+pub const POST_RESOLVE_LOCKFILE_SAVE_REASON: &str = "post-resolve-lockfile-save";
+
+/// Reason string returned when a post-resolve Fast-Path Install's plan would install a package
+/// Arborist marked inert (see [`ResolvedLockfile::inert`]).
+pub const POST_RESOLVE_INERT_REASON: &str = "post-resolve-inert";
 
 /// Reason string returned when a no-op `npm install` can't put the existing Hidden Lockfile into
 /// the format npm would write it in. npm then saves it, as it does on every install.
@@ -829,6 +846,27 @@ pub struct FastPathResult {
     /// hook keeps when it prunes failed optional dependencies from the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_lockfile_format: Option<JsonFormat>,
+    /// On a fallback of an `npm install` whose lockfile is missing or out of sync with the
+    /// manifests and nothing else: the hook may let Arborist resolve the tree and run the
+    /// Fast-Path again on the lockfile it would save (see [`FastPathOptions::resolved_lockfile`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub post_resolve: bool,
+    /// With [`FastPathOptions::resolved_lockfile`] and [`FastPathStatus::Done`], what the install
+    /// changed, for the diff the hook hands npm's `reify-output.js`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<ResultDiff>,
+}
+
+/// The locations an install added, changed, and removed, each counted in npm's summary as
+/// [`FastPathResult::added`], [`FastPathResult::changed`], and [`FastPathResult::removed`]. Under
+/// `install-strategy=linked`, they are store package locations
+/// (`node_modules/.store/<key>/node_modules/<name>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultDiff {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
 }
 
 /// A Git dependency of the plan, as the hook needs it to build its Git Memo key: the extract spec
@@ -966,6 +1004,8 @@ impl FastPathResult {
             lockfile_save: plan.lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
+            post_resolve: false,
+            diff: None,
         }
     }
 
@@ -1010,6 +1050,8 @@ impl FastPathResult {
             lockfile_save: plan.noop_lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
+            post_resolve: false,
+            diff: None,
         }
     }
 
@@ -1048,6 +1090,8 @@ impl FastPathResult {
             lockfile_save: None,
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
+            post_resolve: false,
+            diff: None,
         }
     }
 
@@ -1191,7 +1235,12 @@ fn check_script_policy_preflight<S: ReasonSink>(
     //     (`lib/commands/ci.js`, `lib/commands/install.js`). Fall back BEFORE touching
     //     `node_modules` so vanilla npm preserves pre-reify ordering and never runs `preinstall`
     //     twice on fallback.
-    if npm_major >= 12 && !policy.ignore_scripts() && manifests.root.has_preinstall_script() {
+    //     After Arborist resolved (`resolved_lockfile`), npm already ran it.
+    if npm_major >= 12
+        && !opts.post_resolve()
+        && !policy.ignore_scripts()
+        && manifests.root.has_preinstall_script()
+    {
         sink.report(script_policy_reason(ROOT_PREINSTALL_REASON, None))?;
     }
 
@@ -1265,6 +1314,68 @@ pub struct FastPathOptions {
     /// that run falls back on any remaining miss; a session falls back on anything still missing
     /// after the hook answered a prefetch for it.
     pub prefetch: bool,
+    /// A post-resolve Fast-Path Install: the lockfile npm's Arborist resolved for this `npm
+    /// install` and is about to save, installed in place of the project's `package-lock.json`
+    /// (missing or out of sync). Arborist saves the lockfile and npm runs the root's lifecycle
+    /// scripts, so the run falls back on any dependency or workspace script
+    /// ([`POST_RESOLVE_SCRIPTS_REASON`]), checks no root script, and reports [`ResultDiff`].
+    pub resolved_lockfile: Option<Arc<ResolvedLockfile>>,
+}
+
+/// The lockfile npm's Arborist resolved, as the hook hands it to a post-resolve Fast-Path Install
+/// (see [`FastPathOptions::resolved_lockfile`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedLockfile {
+    /// `package-lock.json` as Arborist would save it.
+    pub text: Arc<str>,
+    /// The resolved tree's nodes whose manifest carries `_integrity`, by lockfile location: the
+    /// ones Arborist resolved from a packument, not loaded from the lockfile. Under
+    /// `install-strategy=linked`, `#saveLinkedHiddenLockfile` records a store package's
+    /// `integrity` only from its manifest, so the Hidden Lockfile has it for these nodes alone.
+    pub manifest_integrity: BTreeMap<String, String>,
+    /// The lockfile locations Arborist marked inert (optional packages this platform or engine
+    /// can't install, with everything only they depend on), which reify skips. A plan that would
+    /// install one of them disagrees with Arborist, so the run falls back
+    /// ([`POST_RESOLVE_INERT_REASON`]).
+    pub inert: BTreeSet<String>,
+    /// Under `install-strategy=linked`, the dependency key order of each resolved node whose
+    /// order in Arborist's memory differs from the lockfile's (a node resolved from a packument
+    /// keeps its manifest's order), by lockfile location. npm's store keys follow it.
+    pub dep_order: Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>,
+}
+
+/// The tree facts after the NUL in the hook's [`ResolvedLockfile`] payload.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResolvedTreeFacts {
+    #[serde(default)]
+    manifest_integrity: BTreeMap<String, String>,
+    #[serde(default)]
+    inert: BTreeSet<String>,
+    #[serde(default)]
+    dep_order: BTreeMap<String, crate::linked::ManifestKeyOrder>,
+}
+
+/// A malformed [`ResolvedLockfile`] payload.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid resolved tree facts: {0}")]
+pub struct ResolvedLockfileError(#[from] serde_json::Error);
+
+impl ResolvedLockfile {
+    /// Parses the hook's payload: the lockfile text, then optionally a NUL and a JSON object with
+    /// [`Self::manifest_integrity`] and [`Self::inert`]. A JSON text never contains a raw NUL.
+    pub fn parse(raw: &str) -> Result<Self, ResolvedLockfileError> {
+        let (text, facts) = match raw.split_once('\0') {
+            Some((text, facts)) => (text, serde_json::from_str(facts)?),
+            None => (raw, ResolvedTreeFacts::default()),
+        };
+        Ok(Self {
+            text: Arc::from(text),
+            manifest_integrity: facts.manifest_integrity,
+            inert: facts.inert,
+            dep_order: Arc::new(facts.dep_order),
+        })
+    }
 }
 
 impl FastPathOptions {
@@ -1273,8 +1384,64 @@ impl FastPathOptions {
             store_dir: self.store_dir.clone(),
             cacache_dir: self.cacache_dir.clone(),
             fetch_misses: self.prefetch,
+            resolved_lockfile: self.resolved_lockfile.as_ref().map(|r| Arc::clone(&r.text)),
+            resolved_key_orders: self
+                .resolved_lockfile
+                .as_ref()
+                .filter(|r| !r.dep_order.is_empty())
+                .map(|r| Arc::clone(&r.dep_order)),
         }
     }
+
+    /// Whether this run installs a lockfile Arborist resolved (see [`Self::resolved_lockfile`]).
+    fn post_resolve(&self) -> bool {
+        self.resolved_lockfile.is_some()
+    }
+}
+
+/// Whether `plan` installs a package from any of the lockfile `locations`: under
+/// `install-strategy=linked`, a store package built from one of them.
+fn plans_any(plan: &Plan, locations: &BTreeSet<String>) -> bool {
+    if locations.is_empty() {
+        return false;
+    }
+    match plan.linked.as_deref() {
+        Some(linked) => linked
+            .source_lockfile_paths
+            .values()
+            .chain(linked.shared_source_paths.values().flatten())
+            .any(|source| locations.contains(source)),
+        None => plan
+            .nodes
+            .iter()
+            .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
+            .any(|node| locations.contains(&node.path)),
+    }
+}
+
+/// Fills [`LinkedPlanMeta::store_integrity`] from the resolved nodes' manifest integrity. npm's
+/// isolated tree builds a store package from the first node with its key that its traversal
+/// reaches, the one [`LinkedPlanMeta::source_lockfile_paths`] names, so copies sharing the key
+/// don't count.
+fn fill_store_integrity(
+    linked: &mut crate::linked::LinkedPlanMeta,
+    manifest_integrity: &BTreeMap<String, String>,
+) {
+    linked.store_integrity = linked
+        .source_lockfile_paths
+        .iter()
+        .filter_map(|(location, source)| {
+            Some((location.clone(), manifest_integrity.get(source)?.clone()))
+        })
+        .collect();
+}
+
+/// With [`FastPathOptions::resolved_lockfile`], a no-op result that npm's reify would follow with
+/// scripts or bin phases: the run falls back before it changes `node_modules`.
+fn post_resolve_noop_declines(opts: &FastPathOptions, res: &FastPathResult) -> bool {
+    opts.post_resolve()
+        && res.status == FastPathStatus::Noop
+        && (!res.scripts.is_empty() || !res.script_plan.is_empty() || !res.bin_phases.is_empty())
 }
 
 /// Per-phase timings emitted under `NPM_REFLINK_DEBUG=1`.
@@ -1399,6 +1566,14 @@ fn run_fast_path_inner(
     );
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
+    let resolvable = evaluated.resolvable;
+    if opts.debug
+        && let Some(why) = evaluated.unresolvable_because
+    {
+        debug_log(format_args!(
+            "[npm-reflink] post-resolve fast-path: off ({why})"
+        ));
+    }
     if opts.debug && lookup.total() > 0 {
         debug_log(format_args!(
             "[npm-reflink] integrity lookup: memo={} packument={} tarball={} sha1={} miss={} \
@@ -1420,7 +1595,10 @@ fn run_fast_path_inner(
             if opts.debug {
                 timings.emit_debug(FastPathStatus::Fallback, Some(&reason_str), elapsed);
             }
-            return Ok(FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts, &owned));
+            let mut result =
+                FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts, &owned);
+            result.post_resolve = resolvable;
+            return Ok(result);
         }
     };
     progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
@@ -1461,6 +1639,24 @@ fn run_fast_path_inner(
         FastPathResult::fallback(reason, elapsed)
     };
 
+    // Arborist saves the lockfile it resolved as it is, apart from the `bin` that `bin-links`
+    // normalizes on each package it links (`Plan::materialize_bin_edits`), which the hook applies
+    // to the packages this run reports added or changed. A plan that npm would save differently
+    // even without linking anything means the plan and Arborist's tree may disagree.
+    if opts.post_resolve() && plan.noop_lockfile_save.is_some() {
+        return Ok(emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON, &timings));
+    }
+    if let Some(resolved) = opts.resolved_lockfile.as_deref()
+        && plans_any(&plan, &resolved.inert)
+    {
+        return Ok(emit_fallback(POST_RESOLVE_INERT_REASON, &timings));
+    }
+    if let Some(resolved) = opts.resolved_lockfile.as_deref()
+        && let Some(linked) = plan.linked.as_deref_mut()
+    {
+        fill_store_integrity(linked, &resolved.manifest_integrity);
+    }
+
     // 1a-1d. Script Policy checks that need vanilla npm, before anything is touched.
     if let Err(reason) = check_script_policy_preflight(
         &mut FirstReason,
@@ -1474,7 +1670,10 @@ fn run_fast_path_inner(
             IneligibleReason::ScriptPolicy { code, .. } => code,
             other => other.to_string(),
         };
-        if plan.command == InstallCommand::Install && code == ROOT_PREINSTALL_REASON {
+        if !opts.post_resolve()
+            && plan.command == InstallCommand::Install
+            && code == ROOT_PREINSTALL_REASON
+        {
             let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
             let _ =
                 isolate_hardlinked_packages(&opts.cwd, &plan, store.as_ref(), materializer, true);
@@ -1524,11 +1723,17 @@ fn run_fast_path_inner(
                 Some(materializer),
             )
         {
+            if post_resolve_noop_declines(opts, &res) {
+                return Ok(emit_fallback(POST_RESOLVE_SCRIPTS_REASON, &timings));
+            }
             let need_isolate = !materializer.hardlinks_enabled()
                 || (!plan.ignore_scripts
                     && (root_has_project_scripts(&manifests.root, &opts.cwd)
                         || !res.script_plan.is_empty()));
             if res.status == FastPathStatus::Noop {
+                if opts.post_resolve() && need_isolate {
+                    return Ok(emit_fallback(POST_RESOLVE_SCRIPTS_REASON, &timings));
+                }
                 if need_isolate {
                     let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
                     isolate_hardlinked_packages(
@@ -1540,14 +1745,17 @@ fn run_fast_path_inner(
                     )?;
                 }
                 link_noop_bins(&opts.cwd, &mut res, materializer.umask(), opts.debug)?;
-                sync_noop_hidden_lockfile(
+                if !sync_noop_hidden_lockfile(
                     &opts.cwd,
                     &lockfile_raw,
                     &plan,
                     &manifests,
                     &mut res,
                     materializer.umask(),
-                )?;
+                    opts.post_resolve(),
+                )? {
+                    return Ok(emit_fallback(HIDDEN_LOCKFILE_FORMAT_REASON, &timings));
+                }
             }
             return Ok(res);
         }
@@ -1573,9 +1781,12 @@ fn run_fast_path_inner(
                     // Before handing off to vanilla npm (which retains unchanged packages from an
                     // earlier `--ignore-scripts` install), break any Store Entry hardlinks when
                     // hardlinks are disabled or project lifecycle scripts will run so those
-                    // scripts see private writable files.
-                    if !materializer.hardlinks_enabled()
-                        || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, &manifests))
+                    // scripts see private writable files. Post-resolve runs must stay read-only
+                    // before publication is granted; the hook runs `isolate-tree` itself.
+                    if !opts.post_resolve()
+                        && (!materializer.hardlinks_enabled()
+                            || (!plan.ignore_scripts
+                                && project_has_any_scripts(&opts.cwd, &manifests)))
                     {
                         let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
                         let _ = isolate_hardlinked_packages(
@@ -1892,6 +2103,13 @@ fn run_fast_path_inner(
     if !ROLLBACK_IDENTITY_SUPPORTED && script_plan_needs_rollback(&resolved_scripts.script_plan) {
         return Ok(emit_fallback(NO_ROLLBACK_IDENTITY_REASON, &timings));
     }
+    if opts.post_resolve()
+        && (!resolved_scripts.scripts.is_empty()
+            || !resolved_scripts.script_plan.is_empty()
+            || !resolved_scripts.bin_phases.is_empty())
+    {
+        return Ok(emit_fallback(POST_RESOLVE_SCRIPTS_REASON, &timings));
+    }
     // 4c. npm extracts a registry package without `resolved` by its registry manifest, whose bins
     //     pacote marks executable: read them from the manifest-bins memo or npm's cached
     //     packument, or leave it to npm.
@@ -1973,6 +2191,7 @@ fn run_fast_path_inner(
             return Ok(res);
         }
         let mut publish_tx = PublishTransaction::new(materializer);
+        begin_publication(&opts.cwd)?;
         for ws_rel in manifests.workspaces.keys() {
             let ws_nm = opts.cwd.join(ws_rel).join("node_modules");
             if let Some(handle) =
@@ -2011,6 +2230,7 @@ fn run_fast_path_inner(
         }
         let mut result =
             FastPathResult::done(&plan, 0, elapsed, Vec::new(), Vec::new(), Vec::new());
+        result.diff = opts.post_resolve().then(ResultDiff::default);
         if !parked.is_empty() {
             result.deferred_trash = Some(DeferredTrash {
                 store_root: store.root().to_path_buf(),
@@ -2164,6 +2384,7 @@ fn run_fast_path_inner(
             })
             .collect();
         let mut publish_tx = PublishTransaction::new(materializer);
+        begin_publication(&opts.cwd)?;
 
         // Phase 1a: Swap/displace workspace nested `node_modules`.
         for ws_rel in manifests.workspaces.keys() {
@@ -2280,15 +2501,11 @@ fn run_fast_path_inner(
         )
     });
 
-    // 10. Touch Store Entries for LRU garbage collection. `Store::touch` reuses the mtime this
-    //     `lookup` already read and skips entries whose mtime is under `LRU_TOUCH_INTERVAL` old.
+    // 10. Touch Store Entries for LRU garbage collection, best effort: the tree is published.
+    //     `Store::touch` reuses the mtime this `lookup` already read and skips entries whose
+    //     mtime is under `LRU_TOUCH_INTERVAL` old.
     let t_touch = Instant::now();
-    entries
-        .par_iter()
-        .try_for_each(|(_, entry)| -> Result<(), FastPathError> {
-            store.touch(entry)?;
-            Ok(())
-        })?;
+    touch_store_entries(&store, &entries);
     timings.touch = t_touch.elapsed();
 
     let elapsed = total_start.elapsed();
@@ -2304,24 +2521,18 @@ fn run_fast_path_inner(
         materializer.umask(),
         &opts.cwd,
     );
-    let added = if plan.is_linked() {
-        // Mirrors `reify-output.js#L75`: under `linked`, only materialized store package nodes
-        // (`isInStore && !isLink`) increment `summary.added`.
-        plan.nodes
-            .iter()
-            .filter(|node| {
-                !matches!(
-                    node.kind,
-                    PlannedNodeKind::Link { .. } | PlannedNodeKind::Bundled { .. }
-                )
-            })
-            .count()
-    } else {
-        plan.nodes
-            .iter()
-            .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
-            .count()
-    };
+    // Mirrors `reify-output.js#L75`: under `linked`, only materialized store package nodes
+    // (`isInStore && !isLink`) increment `summary.added`.
+    let counted = plan.nodes.iter().filter(|node| match node.kind {
+        PlannedNodeKind::Bundled { .. } => false,
+        PlannedNodeKind::Link { .. } => !plan.is_linked(),
+        _ => true,
+    });
+    let diff = opts.post_resolve().then(|| ResultDiff {
+        added: counted.clone().map(|node| node.path.clone()).collect(),
+        ..ResultDiff::default()
+    });
+    let added = counted.count();
     let mut result = FastPathResult::done(
         &plan,
         added,
@@ -2331,6 +2542,11 @@ fn run_fast_path_inner(
         resolved_scripts.unreviewed_scripts,
     );
     result.bin_phases = resolved_scripts.bin_phases;
+    if diff.is_some() {
+        // Arborist saves the lockfile.
+        result.lockfile_save = None;
+    }
+    result.diff = diff;
     result.published_trees = published_trees;
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&plan, &manifests).into_owned());
     result.deprecations = plan_deprecations(&plan);
@@ -2344,8 +2560,24 @@ fn run_fast_path_inner(
 struct InPlace {
     /// The whole plan: the new tree's `.bin` links and Hidden Lockfile come from it.
     full: Box<Plan>,
-    delta: crate::reconcile::Reconcile,
+    delta: InPlaceDelta,
     _lock: Box<dyn Send>,
+}
+
+/// What an in-place update changes, by install strategy.
+enum InPlaceDelta {
+    Hoisted(crate::reconcile::Reconcile),
+    Linked(crate::reconcile::LinkedReconcile),
+}
+
+impl InPlaceDelta {
+    /// Locations the update materializes.
+    fn materialized(&self) -> BTreeSet<&str> {
+        match self {
+            Self::Hoisted(delta) => delta.materialized(),
+            Self::Linked(delta) => delta.materialized(),
+        }
+    }
 }
 
 /// Name every in-place staging and displaced directory starts with. The leading dot keeps npm
@@ -2369,6 +2601,109 @@ fn in_place_temp(dir: &Path, marker: &str) -> PathBuf {
     ))
 }
 
+/// Creates the staging root an in-place update materializes the packages of `live_nm` into, with
+/// [`PackageMaterializer::create_staging`], so a hook that ends the run before it publishes knows
+/// the path and nothing appears in a live tree before then. It goes beside `live_nm`
+/// (`node_modules.npm-reflink-tmp-<pid>…`), or inside it (`.npm-reflink-stage.npm-reflink-tmp-…`)
+/// when `live_nm` is on another filesystem than its parent (a mounted `node_modules`), where the
+/// packages couldn't be renamed into place from beside it.
+fn create_in_place_staging(
+    materializer: &dyn PackageMaterializer,
+    live_nm: &Path,
+) -> Result<PathBuf, FastPathError> {
+    let create = |target: &Path| {
+        materializer
+            .create_staging(target)
+            .map_err(|source| FastPathError::Io {
+                operation: "create_staging",
+                path: target.to_path_buf(),
+                source,
+            })
+    };
+    let staged = create(live_nm)?;
+    if same_mount(live_nm, &staged) {
+        return Ok(staged);
+    }
+    let _ = materializer.abort_staging(&staged);
+    create(&live_nm.join(IN_PLACE_STAGE))
+}
+
+/// Whether `staged` (created directly in `live`'s parent) is on the same mount as `live`, so
+/// `rename(2)` between them will not fail with `EXDEV`. Returns `true` when `live` doesn't exist
+/// yet (it will be created in `staged`'s parent) or the platform has no mount distinction.
+fn same_mount(live: &Path, staged: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(live_meta) = fs::metadata(live) else {
+            return true;
+        };
+        let Ok(staged_meta) = fs::metadata(staged) else {
+            return true;
+        };
+        if live_meta.dev() != staged_meta.dev() {
+            return false;
+        }
+        // On Linux, a bind mount of `live` onto a directory from the same backing filesystem
+        // shares its parent's `st_dev` yet still returns `EXDEV` on `rename(2)` across the mount
+        // boundary. Check `/proc/self/mountinfo` so bind-mounted `node_modules` stage inside it.
+        #[cfg(target_os = "linux")]
+        {
+            if let (Ok(canon), Ok(mountinfo)) =
+                (fs::canonicalize(live), fs::read("/proc/self/mountinfo"))
+                && mountinfo_has_mount_point(&mountinfo, &canon)
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (live, staged);
+        true
+    }
+}
+
+/// Whether `mountinfo` (raw bytes of Linux `/proc/self/mountinfo`) lists `target` as a mount point.
+///
+/// Each line has `<mount_id> <parent_id> <major:minor> <root> <mount_point> ...` with spaces,
+/// tabs, newlines, and backslashes in `<mount_point>` octal-escaped by the kernel (`\040`, etc.),
+/// while arbitrary non-UTF-8 path bytes are emitted raw.
+#[cfg(any(target_os = "linux", test))]
+fn mountinfo_has_mount_point(mountinfo: &[u8], target: &Path) -> bool {
+    let target_bytes = target.as_os_str().as_encoded_bytes();
+    mountinfo.split(|&b| b == b'\n').any(|line| {
+        line.split(|&b| b == b' ')
+            .nth(4)
+            .is_some_and(|field| unescape_mountinfo_field(field) == target_bytes)
+    })
+}
+
+/// Reverses Linux `seq_escape` octal escapes (`\NNN`) in a `/proc/self/mountinfo` path field.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo_field(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Takes the project lock and plans the in-place update of the existing tree, or says why npm
 /// must install instead.
 fn plan_in_place(
@@ -2376,17 +2711,42 @@ fn plan_in_place(
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
     materializer: &dyn PackageMaterializer,
-) -> Result<(crate::reconcile::Reconcile, Box<dyn Send>), String> {
+) -> Result<(InPlaceDelta, Box<dyn Send>), String> {
     if !materializer.hardlinks_enabled() {
         return Err("hardlinks are off, so kept packages need private files".to_owned());
     }
     if !plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests) {
         return Err("the project runs lifecycle scripts".to_owned());
     }
+    if plan.is_linked() {
+        if !opts
+            .runtime
+            .as_ref()
+            .is_some_and(NpmRuntime::supports_linked_in_place)
+        {
+            return Err("this npm updates a linked tree differently".to_owned());
+        }
+        // npm rebuilds every link it keeps, which runs (or reports) the install scripts of the
+        // store package behind it.
+        if !plan.ignore_scripts
+            && let Some(node) = plan.nodes.iter().find(|node| {
+                matches!(
+                    node.kind,
+                    PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
+                ) && (node.mutable || opts.cwd.join(&node.path).join("binding.gyp").is_file())
+            })
+        {
+            return Err(format!("store package `{}` has install scripts", node.path));
+        }
+    }
     let lock = materializer
         .acquire_project_lock(&opts.cwd.join("node_modules"))
         .map_err(|err| format!("the project lock is unavailable ({err})"))?;
-    let delta = crate::reconcile::plan_reconcile(&opts.cwd, plan)?;
+    let delta = if plan.is_linked() {
+        InPlaceDelta::Linked(crate::reconcile::plan_linked_reconcile(&opts.cwd, plan)?)
+    } else {
+        InPlaceDelta::Hoisted(crate::reconcile::plan_reconcile(&opts.cwd, plan)?)
+    };
     Ok((delta, lock))
 }
 
@@ -2440,9 +2800,10 @@ impl Drop for CreatedDirs {
 }
 
 /// Publishes an in-place update: materializes every added or changed package (`plan` holds only
-/// those) beside the live tree, swaps each into place and moves each removed package aside, all
-/// rolled back together on error, then relinks `.bin`, deletes the old packages, and writes the
-/// Hidden Lockfile last, so a run that stops early leaves a tree npm reads from disk.
+/// those) beside the live tree, swaps each into place, moves each removed package aside, relinks
+/// `.bin` and swaps in the Hidden Lockfile, all rolled back together on error. Only then does it
+/// delete what it replaced, so an error leaves the tree as it was, and a run that stops early
+/// leaves a tree npm reads from disk.
 #[expect(
     clippy::too_many_arguments,
     reason = "publication reuses the run's resolved Store Entries, store, lockfile, and timings"
@@ -2462,6 +2823,23 @@ fn publish_in_place(
     let InPlace {
         full, delta, _lock, ..
     } = in_place;
+    let delta = match delta {
+        InPlaceDelta::Hoisted(delta) => delta,
+        InPlaceDelta::Linked(delta) => {
+            return publish_linked_in_place(
+                opts,
+                materializer,
+                LinkedInPlace { full, delta, _lock },
+                plan,
+                entries,
+                store,
+                lockfile_raw,
+                manifests,
+                timings,
+                total_start,
+            );
+        }
+    };
     let cwd = &opts.cwd;
     let umask = materializer.umask();
     let io_err = |operation: &'static str, path: &Path| {
@@ -2473,6 +2851,34 @@ fn publish_in_place(
         }
     };
 
+    // The `package-lock.json` npm saves after this update, before anything changes. After a
+    // post-resolve run, Arborist saves its own.
+    let lockfile_save = if opts.post_resolve() {
+        None
+    } else {
+        match full.in_place_lockfile_save(
+            lockfile_raw,
+            &delta.materialized(),
+            &manifests.root_format,
+        ) {
+            Ok(save) => save,
+            Err(why) => {
+                let elapsed = total_start.elapsed();
+                if opts.debug {
+                    debug_log(format_args!(
+                        "[npm-reflink] in-place update: package-lock.json: {why}"
+                    ));
+                    timings.emit_debug(
+                        FastPathStatus::Fallback,
+                        Some(EXISTING_TREE_REASON),
+                        elapsed,
+                    );
+                }
+                return Ok(FastPathResult::fallback(EXISTING_TREE_REASON, elapsed));
+            }
+        }
+    };
+
     // Declared first so it drops last: the rollback below restores the old packages before the
     // directories created for the new ones are removed.
     let mut created = CreatedDirs {
@@ -2481,17 +2887,14 @@ fn publish_in_place(
     };
     let mut staging_guard = StagingGuard::new(materializer);
 
-    // 1. Materialize every added or changed package into a staging root inside each
-    //    `node_modules` it lands in.
+    // 1. Materialize every added or changed package into a staging root beside each
+    //    `node_modules` it lands in (see `create_in_place_staging`). A `node_modules` that doesn't
+    //    exist yet is created only once the run publishes (step 2).
     let t_mat = Instant::now();
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     if !plan.nodes.is_empty() {
         for nm_rel in collect_top_nm_roots(plan) {
-            let live_nm = cwd.join(&nm_rel);
-            created.ensure(&live_nm, umask)?;
-            let staged = in_place_temp(&live_nm, IN_PLACE_TMP_MARKER);
-            fs::create_dir(&staged).map_err(io_err("create_dir", &staged))?;
-            set_dir_mode(&staged, umask)?;
+            let staged = create_in_place_staging(materializer, &cwd.join(&nm_rel))?;
             staging_guard.track(format!("root:{nm_rel}"), staged.clone());
             staged_nm_roots.insert(nm_rel, staged);
         }
@@ -2513,6 +2916,7 @@ fn publish_in_place(
     let t_swap = Instant::now();
     let mut publish_tx = PublishTransaction::new(materializer);
     let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    begin_publication(cwd)?;
     for loc in delta.top_materialized() {
         let staged = resolve_planned_in_staged(cwd, &staged_nm_roots, loc)?;
         let live = cwd.join(loc);
@@ -2552,16 +2956,24 @@ fn publish_in_place(
     // 3. `.bin`: retire every bin path of the removed and replaced packages, as npm does, then
     //    link the bins of the materialized packages and the workspace links in one pass, as
     //    `reify.js` `[_build]` does for added, changed, and `linkedFromRoot` nodes. A rebuilt
-    //    package takes a `.bin` entry from a kept one, as `bin-links` does with `force`.
+    //    package takes a `.bin` entry from a kept one, as `bin-links` does with `force`. Each
+    //    entry retired or replaced is moved aside, so a rollback puts it back.
     let t_bins = Instant::now();
     for link in &delta.retired_bins {
         let path = cwd.join(link);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let aside = in_place_temp(&parent, IN_PLACE_OLD_MARKER);
+        match fs::rename(&path, &aside) {
+            Ok(()) => publish_tx.push(SwapHandle {
+                target: path,
+                kind: SwapHandleKind::DisplacedForRemoval { displaced: aside },
+            }),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(source) => {
                 return Err(FastPathError::Io {
-                    operation: "remove_file",
+                    operation: "rename",
                     path,
                     source,
                 });
@@ -2573,7 +2985,7 @@ fn publish_in_place(
     // `relink_bins` fixes the target of each link it creates or replaces, as `link-bin.js` does.
     // A workspace link already in place keeps its target as it is; a materialized package's
     // target is new, so it is fixed even when its link was already in place.
-    relink_bins(cwd, &rebuilt_bins, umask)?;
+    relink_bins_in(cwd, &rebuilt_bins, umask, &mut created, &mut publish_tx)?;
     let materialized_bins: Vec<PlannedBinLink> = rebuilt_bins
         .into_iter()
         .filter(|bin| materialized.contains(bin.node_path.as_str()))
@@ -2581,34 +2993,42 @@ fn publish_in_place(
     crate::bin_links::fix_bin_targets(cwd, &materialized_bins, umask)?;
     timings.bin_links = t_bins.elapsed();
 
-    // 4. Everything is in place: delete (or park) the old packages and the empty staging roots.
+    // 4. The Hidden Lockfile, swapped in before the commit, so a failure rolls back the packages
+    //    and `.bin` entries with it. npm records the normalized `bin` of the packages it linked,
+    //    and the lockfile's own of every package it kept.
+    let t_hidden = Instant::now();
+    let hidden_json = format_hidden_lockfile_with_mode(
+        lockfile_raw,
+        &full,
+        manifests,
+        HiddenBinMode::Materialized(&materialized),
+    )?;
+    let hidden_path = publish_hidden_lockfile_in(
+        materializer,
+        &mut publish_tx,
+        &cwd.join("node_modules"),
+        &hidden_json,
+        umask,
+    )?;
+    timings.hidden_lockfile = t_hidden.elapsed();
+
+    // 5. Everything is in place: delete (or park) the old packages, the old `.bin` entries and
+    //    Hidden Lockfile, and the empty staging roots. Nothing after the commit fails the run.
     let t_commit = Instant::now();
     let parked = publish_tx.commit(Some(store), opts.defer_delete);
     created.armed = false;
     drop(staging_guard);
+    in_place_committed_fault();
     for dir in &touched_dirs {
         let _ = materializer.sweep_stale_siblings(&dir.join(IN_PLACE_STAGE));
     }
-    timings.swap += t_commit.elapsed();
-
-    // 5. The Hidden Lockfile, last and atomically, then refreshed so every directory the update
-    //    touched is no newer than it (`assertNoNewer`).
-    let t_hidden = Instant::now();
-    let hidden_json = format_hidden_lockfile(lockfile_raw, &full, manifests)?;
-    let root_nm = cwd.join("node_modules");
-    let tmp_hidden = in_place_temp(&root_nm, IN_PLACE_TMP_MARKER);
-    write_hidden_lockfile(&tmp_hidden, &hidden_json, umask)?;
-    let hidden_path = root_nm.join(HIDDEN_LOCKFILE_NAME);
-    if let Err(source) = fs::rename(&tmp_hidden, &hidden_path) {
-        let _ = fs::remove_file(&tmp_hidden);
-        return Err(FastPathError::Io {
-            operation: "rename",
-            path: hidden_path,
-            source,
-        });
+    for nm_rel in staged_nm_roots.keys() {
+        let _ = materializer.sweep_stale_siblings(&cwd.join(nm_rel));
     }
-    touch_file_now(&hidden_path)?;
-    timings.hidden_lockfile = t_hidden.elapsed();
+    // Refreshed so every directory the update touched (the commit included) is no newer than the
+    // Hidden Lockfile (`assertNoNewer`). On failure, the next install reads `node_modules` itself.
+    let _ = touch_file_now(&hidden_path);
+    timings.swap += t_commit.elapsed();
     drop(_lock);
     progress::done(progress::StepKind::Link, || {
         format!(
@@ -2619,14 +3039,9 @@ fn publish_in_place(
         )
     });
 
-    // 6. Touch the materialized Store Entries for LRU garbage collection.
+    // 6. Touch the materialized Store Entries for LRU garbage collection, best effort.
     let t_touch = Instant::now();
-    entries
-        .par_iter()
-        .try_for_each(|(_, entry)| -> Result<(), FastPathError> {
-            store.touch(entry)?;
-            Ok(())
-        })?;
+    touch_store_entries(store, &entries);
     timings.touch = t_touch.elapsed();
 
     let elapsed = total_start.elapsed();
@@ -2650,6 +3065,296 @@ fn publish_in_place(
     );
     result.removed = delta.removed.len();
     result.changed = delta.changed.len();
+    result.lockfile_save = lockfile_save;
+    if opts.post_resolve() {
+        result.diff = Some(ResultDiff {
+            added: delta.added.iter().cloned().collect(),
+            changed: delta.changed.iter().cloned().collect(),
+            removed: delta.removed.iter().cloned().collect(),
+        });
+    }
+    result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());
+    result.deprecations = plan_deprecations(plan);
+    if !parked.is_empty() {
+        result.deferred_trash = Some(DeferredTrash {
+            store_root: store.root().to_path_buf(),
+            entries: parked,
+        });
+    }
+    Ok(result)
+}
+
+/// An in-place update of an existing `install-strategy=linked` tree, under the project lock.
+struct LinkedInPlace {
+    full: Box<Plan>,
+    delta: crate::reconcile::LinkedReconcile,
+    _lock: Box<dyn Send>,
+}
+
+/// Publishes an in-place update of a `linked` tree (see [`crate::reconcile::LinkedReconcile`]),
+/// in the order npm's reify leaves the same tree: every added or changed store package
+/// (materialized in parallel beside the live tree, `plan` holds only those) and every new or
+/// re-pointed link is swapped into place, every orphaned `.store` entry and top-level link moved
+/// aside, the links' `.bin` entries linked as npm's rebuild does, the stale ones moved aside, and
+/// the Hidden Lockfile swapped in, all rolled back together on error. Only then is everything
+/// moved aside deleted. Kept store packages, and the files their scripts built, stay as they are.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "publication reuses the run's resolved Store Entries, store, lockfile, and timings"
+)]
+fn publish_linked_in_place(
+    opts: &FastPathOptions,
+    materializer: &dyn PackageMaterializer,
+    in_place: LinkedInPlace,
+    plan: &Plan,
+    entries: BTreeMap<Integrity, StoreEntry>,
+    store: &Store,
+    lockfile_raw: &str,
+    manifests: &ProjectManifests<'_>,
+    mut timings: PhaseTimings,
+    total_start: Instant,
+) -> Result<FastPathResult, FastPathError> {
+    let LinkedInPlace { full, delta, _lock } = in_place;
+    let cwd = &opts.cwd;
+    let umask = materializer.umask();
+    let io_err = |operation: &'static str, path: &Path| {
+        let path = path.to_path_buf();
+        move |source| FastPathError::Io {
+            operation,
+            path,
+            source,
+        }
+    };
+    let invalid = |path: PathBuf, why: &str| FastPathError::Io {
+        operation: "stage_swap",
+        path,
+        source: io::Error::new(io::ErrorKind::InvalidInput, why.to_owned()),
+    };
+
+    // Declared first so it drops last: the rollback below restores the old entries before the
+    // folders created for the new ones are removed.
+    let mut created = CreatedDirs {
+        dirs: Vec::new(),
+        armed: true,
+    };
+    let mut staging_guard = StagingGuard::new(materializer);
+
+    // 1. Materialize every added or changed store package into one staging root beside
+    //    `node_modules` (see `create_in_place_staging`), in parallel.
+    let t_mat = Instant::now();
+    let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if !plan.nodes.is_empty() {
+        let staged = create_in_place_staging(materializer, &cwd.join("node_modules"))?;
+        staging_guard.track("root:node_modules".to_owned(), staged.clone());
+        staged_nm_roots.insert("node_modules".to_owned(), staged);
+    }
+    let entries = materialize_plan_nodes(
+        cwd,
+        plan,
+        entries,
+        store,
+        &staged_nm_roots,
+        &BTreeSet::new(),
+        false,
+        &BTreeSet::new(),
+        materializer,
+    )?;
+    timings.materialize = t_mat.elapsed();
+
+    // 2. Swap each store package into its `.store/<key>/node_modules`, then each new or
+    //    re-pointed link into place (`reify.js` `#extractOrLink` removes whatever is at a link's
+    //    path first), and move each orphan aside.
+    let t_swap = Instant::now();
+    let mut publish_tx = PublishTransaction::new(materializer);
+    let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let materialized = delta.materialized();
+    begin_publication(cwd)?;
+    for loc in &materialized {
+        let staged = resolve_planned_in_staged(cwd, &staged_nm_roots, loc)?;
+        let live = cwd.join(loc);
+        let Some(parent) = live.parent() else {
+            return Err(invalid(live, "package has no parent"));
+        };
+        created.ensure(parent, umask)?;
+        let beside = in_place_temp(parent, IN_PLACE_TMP_MARKER);
+        fs::rename(&staged, &beside).map_err(io_err("rename", &staged))?;
+        staging_guard.track((*loc).to_owned(), beside.clone());
+        let handle = materializer
+            .stage_swap(&beside, &live, false, None)
+            .map_err(io_err("stage_swap", &live))?;
+        staging_guard.take(loc);
+        publish_tx.push(handle);
+        touched_dirs.insert(parent.to_path_buf());
+    }
+    let targets: BTreeMap<&str, &str> = full
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            PlannedNodeKind::Link { link_target } => {
+                Some((node.path.as_str(), link_target.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    for loc in &delta.links {
+        let Some(link_target) = targets.get(loc.as_str()) else {
+            return Err(invalid(cwd.join(loc), "link is not in the plan"));
+        };
+        let live = cwd.join(loc);
+        let Some(parent) = live.parent() else {
+            return Err(invalid(live, "link has no parent"));
+        };
+        created.ensure(parent, umask)?;
+        let parent_posix = loc.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let beside = in_place_temp(parent, IN_PLACE_TMP_MARKER);
+        create_dir_symlink(
+            Path::new(&relative_posix_path(parent_posix, link_target)),
+            &beside,
+        )?;
+        staging_guard.track(format!("link:{loc}"), beside.clone());
+        let handle = materializer
+            .stage_swap(&beside, &live, false, None)
+            .map_err(io_err("stage_swap", &live))?;
+        staging_guard.take(&format!("link:{loc}"));
+        publish_tx.push(handle);
+        touched_dirs.insert(parent.to_path_buf());
+    }
+    let mut move_aside =
+        |rel: &str, publish_tx: &mut PublishTransaction<'_>| -> Result<(), FastPathError> {
+            let live = cwd.join(rel);
+            let Some(parent) = live.parent().map(Path::to_path_buf) else {
+                return Ok(());
+            };
+            let aside = in_place_temp(&parent, IN_PLACE_OLD_MARKER);
+            fs::rename(&live, &aside).map_err(io_err("rename", &live))?;
+            publish_tx.push(SwapHandle {
+                target: live,
+                kind: SwapHandleKind::DisplacedForRemoval { displaced: aside },
+            });
+            touched_dirs.insert(parent);
+            Ok(())
+        };
+    for rel in &delta.orphans {
+        move_aside(rel, &mut publish_tx)?;
+    }
+    timings.swap = t_swap.elapsed();
+
+    // 3. `.bin`: `reify.js` `[_build]` rebuilds the added and changed store packages and every
+    //    link (each one's parent is the project), so their bins are linked again with `force`;
+    //    a link already in place stays, and its target is left as it is. The sweep then removes
+    //    every `.bin` entry no link declares, or that resolves to nothing.
+    let t_bins = Instant::now();
+    let rebuilt_bins = crate::bin_links::plan_rebuild_bins(&full, &materialized)?;
+    let relinked_asides = relink_bins_in(cwd, &rebuilt_bins, umask, &mut created, &mut publish_tx)?;
+    let stale =
+        crate::reconcile::stale_bins(cwd, &delta.bin_dirs).map_err(|why| FastPathError::Io {
+            operation: "read_dir",
+            path: cwd.join("node_modules"),
+            source: io::Error::other(why),
+        })?;
+    // What the relink moved aside is already on its way out.
+    let stale: Vec<String> = stale
+        .into_iter()
+        .filter(|rel| !relinked_asides.contains(&cwd.join(rel)))
+        .collect();
+    for rel in &stale {
+        move_aside(rel, &mut publish_tx)?;
+    }
+    timings.bin_links = t_bins.elapsed();
+
+    // 4. The Hidden Lockfile, swapped in before the commit, so a failure rolls back the store
+    //    packages, links and `.bin` entries with it. npm records the normalized `bin` of the
+    //    store packages it linked (`bin-links` normalizes the copy each store node holds), and
+    //    the lockfile's own of every store package it kept.
+    let t_hidden = Instant::now();
+    let hidden_json = format_hidden_lockfile_with_mode(
+        lockfile_raw,
+        &full,
+        manifests,
+        HiddenBinMode::Materialized(&materialized),
+    )?;
+    let hidden_path = publish_hidden_lockfile_in(
+        materializer,
+        &mut publish_tx,
+        &cwd.join("node_modules"),
+        &hidden_json,
+        umask,
+    )?;
+    timings.hidden_lockfile = t_hidden.elapsed();
+
+    // 5. Everything is in place: delete (or park) what was moved aside, the old Hidden Lockfile,
+    //    the empty staging root, and the `@scope` folders the sweep emptied. Nothing after the
+    //    commit fails the run.
+    let t_commit = Instant::now();
+    let parked = publish_tx.commit(Some(store), opts.defer_delete);
+    created.armed = false;
+    drop(staging_guard);
+    in_place_committed_fault();
+    for scope in &delta.scopes {
+        let _ = fs::remove_dir(cwd.join(scope));
+    }
+    for dir in &touched_dirs {
+        let _ = materializer.sweep_stale_siblings(&dir.join(IN_PLACE_STAGE));
+    }
+    if staged_nm_roots.contains_key("node_modules") {
+        let _ = materializer.sweep_stale_siblings(&cwd.join("node_modules"));
+    }
+    // Refreshed so every folder the update touched (the commit included) is no newer than the
+    // Hidden Lockfile. On failure, the next install reads `node_modules` itself.
+    let _ = touch_file_now(&hidden_path);
+    timings.swap += t_commit.elapsed();
+    drop(_lock);
+    // `reify-output.js` counts each added or changed store package; npm's linked diff never
+    // removes anything.
+    progress::done(progress::StepKind::Link, || {
+        format!(
+            "Updated node_modules · {} added, {} changed",
+            delta.added.len(),
+            delta.changed.len(),
+        )
+    });
+
+    // 6. Touch the materialized Store Entries for LRU garbage collection, best effort.
+    let t_touch = Instant::now();
+    touch_store_entries(store, &entries);
+    timings.touch = t_touch.elapsed();
+
+    let elapsed = total_start.elapsed();
+    if opts.debug {
+        debug_log(format_args!(
+            "[npm-reflink] in-place update: added={} changed={} removed=0 kept={} links={} \
+             orphans={} stale_bins={}",
+            delta.added.len(),
+            delta.changed.len(),
+            full.nodes
+                .iter()
+                .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
+                .count()
+                - materialized.len(),
+            delta.links.len(),
+            delta.orphans.len(),
+            stale.len(),
+        ));
+        timings.emit_debug(FastPathStatus::Done, None, elapsed);
+    }
+    let mut result = FastPathResult::done(
+        &full,
+        delta.added.len(),
+        elapsed,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    result.changed = delta.changed.len();
+    if opts.post_resolve() {
+        // Arborist saves the lockfile.
+        result.lockfile_save = None;
+        result.diff = Some(ResultDiff {
+            added: delta.added.iter().cloned().collect(),
+            changed: delta.changed.iter().cloned().collect(),
+            removed: Vec::new(),
+        });
+    }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
     if !parked.is_empty() {
@@ -3981,6 +4686,22 @@ fn build_noop_or_fallback(
     // lock.
     let refreshed = match hidden_lockfile_needs_format(&opts.cwd, plan, manifests) {
         Ok(false) => Ok(()),
+        // Post-resolve runs must stay read-only before publication is granted; decline so npm's
+        // reify rewrites the Hidden Lockfile instead of mutating it without a grant.
+        Ok(true) if opts.post_resolve() => {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(
+                    FastPathStatus::Fallback,
+                    Some(HIDDEN_LOCKFILE_FORMAT_REASON),
+                    elapsed,
+                );
+            }
+            return Some(FastPathResult::fallback(
+                HIDDEN_LOCKFILE_FORMAT_REASON,
+                elapsed,
+            ));
+        }
         Ok(true) => {
             let guard = match lock_with {
                 Some(materializer) => {
@@ -4606,11 +5327,39 @@ fn revalidate_under_lock(
             None,
         )
     {
+        if post_resolve_noop_declines(opts, &res) {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(
+                    FastPathStatus::Fallback,
+                    Some(POST_RESOLVE_SCRIPTS_REASON),
+                    elapsed,
+                );
+            }
+            return Ok(Some(FastPathResult::fallback(
+                POST_RESOLVE_SCRIPTS_REASON,
+                elapsed,
+            )));
+        }
         let need_isolate = !materializer.hardlinks_enabled()
             || (!plan.ignore_scripts
                 && (root_has_project_scripts(&manifests.root, &opts.cwd)
                     || !res.script_plan.is_empty()));
         if res.status == FastPathStatus::Noop {
+            if opts.post_resolve() && need_isolate {
+                let elapsed = total_start.elapsed();
+                if opts.debug {
+                    timings.emit_debug(
+                        FastPathStatus::Fallback,
+                        Some(POST_RESOLVE_SCRIPTS_REASON),
+                        elapsed,
+                    );
+                }
+                return Ok(Some(FastPathResult::fallback(
+                    POST_RESOLVE_SCRIPTS_REASON,
+                    elapsed,
+                )));
+            }
             if need_isolate {
                 let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
                 let _ = isolate_hardlinked_packages(
@@ -4622,22 +5371,37 @@ fn revalidate_under_lock(
                 );
             }
             link_noop_bins(&opts.cwd, &mut res, materializer.umask(), opts.debug)?;
-            sync_noop_hidden_lockfile(
+            if !sync_noop_hidden_lockfile(
                 &opts.cwd,
                 lockfile_raw,
                 plan,
                 manifests,
                 &mut res,
                 materializer.umask(),
-            )?;
+                opts.post_resolve(),
+            )? {
+                let elapsed = total_start.elapsed();
+                if opts.debug {
+                    timings.emit_debug(
+                        FastPathStatus::Fallback,
+                        Some(HIDDEN_LOCKFILE_FORMAT_REASON),
+                        elapsed,
+                    );
+                }
+                return Ok(Some(FastPathResult::fallback(
+                    HIDDEN_LOCKFILE_FORMAT_REASON,
+                    elapsed,
+                )));
+            }
         }
         return Ok(Some(res));
     }
     let reason = if is_install
         && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots)
     {
-        if !materializer.hardlinks_enabled()
-            || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests))
+        if !opts.post_resolve()
+            && (!materializer.hardlinks_enabled()
+                || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests)))
         {
             let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
             let _ =
@@ -4668,9 +5432,10 @@ fn sync_noop_hidden_lockfile(
     manifests: &crate::lockfile::ProjectManifests<'_>,
     res: &mut FastPathResult,
     umask: Umask,
-) -> Result<(), FastPathError> {
+    post_resolve: bool,
+) -> Result<bool, FastPathError> {
     if !plan.has_unnormalized_bins || plan.nodes.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let expected = format_hidden_lockfile_with_mode(
         lockfile_raw,
@@ -4680,14 +5445,17 @@ fn sync_noop_hidden_lockfile(
     )?;
     let hidden_path = cwd.join(HIDDEN_LOCKFILE_REL);
     if fs::read_to_string(&hidden_path).ok().as_deref() == Some(expected.as_str()) {
-        return Ok(());
+        return Ok(true);
+    }
+    if post_resolve {
+        return Ok(false);
     }
     if res.script_plan.is_empty() {
         write_hidden_lockfile(&hidden_path, &expected, umask)?;
     } else {
         res.hidden_lockfile_save = Some(expected);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Returns `true` when the root manifest declares any lifecycle script that npm runs during
@@ -5525,6 +6293,14 @@ fn is_safe_workspace_rel(rel: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && seg != "node_modules")
 }
 
+/// Touches each Store Entry of `entries` for LRU garbage collection once a run published them.
+/// A failure only lets `gc` evict an entry sooner, so it never fails the run.
+fn touch_store_entries(store: &Store, entries: &BTreeMap<Integrity, StoreEntry>) {
+    entries.par_iter().for_each(|(_, entry)| {
+        let _ = store.touch(entry);
+    });
+}
+
 fn touch_file_now(path: &Path) -> Result<(), FastPathError> {
     let file = fs::File::open(path).map_err(|source| FastPathError::Io {
         operation: "open",
@@ -6016,6 +6792,50 @@ impl Drop for StagingGuard<'_> {
 struct PublishTransaction<'a> {
     materializer: &'a dyn PackageMaterializer,
     swaps: Vec<SwapHandle>,
+    /// Files outside every swapped tree that the run changes in place (bin targets), with what
+    /// puts each one back. A rollback restores them before it undoes the swaps.
+    restores: Vec<FileRestore>,
+}
+
+/// How a rollback puts back a file the run changed in place.
+#[derive(Debug)]
+enum FileRestore {
+    /// Sets the mode of `path` (following symlinks, as the `chmod` did) back to `mode`.
+    Mode { path: PathBuf, mode: u32 },
+    /// Renames `backup`, a hardlink to the file `path` was before the run replaced it, back
+    /// over `path`. The commit removes `backup`.
+    Inode { path: PathBuf, backup: PathBuf },
+}
+
+impl FileRestore {
+    fn restore(&self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Mode { path, mode } => {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(path, fs::Permissions::from_mode(*mode))
+            }
+            #[cfg(not(unix))]
+            Self::Mode { .. } => Ok(()),
+            Self::Inode { path, backup } => {
+                // POSIX `rename(2)` is a no-op when both paths already name the same inode (e.g.
+                // rollback ran after creating the hardlink backup but before replacing `path`),
+                // which would leave the backup file behind. Unlink the backup in that case.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if let (Ok(path_meta), Ok(backup_meta)) =
+                        (fs::symlink_metadata(path), fs::symlink_metadata(backup))
+                        && path_meta.dev() == backup_meta.dev()
+                        && path_meta.ino() == backup_meta.ino()
+                    {
+                        return fs::remove_file(backup);
+                    }
+                }
+                fs::rename(backup, path)
+            }
+        }
+    }
 }
 
 impl<'a> PublishTransaction<'a> {
@@ -6023,6 +6843,7 @@ impl<'a> PublishTransaction<'a> {
         Self {
             materializer,
             swaps: Vec::new(),
+            restores: Vec::new(),
         }
     }
 
@@ -6030,7 +6851,58 @@ impl<'a> PublishTransaction<'a> {
         self.swaps.push(handle);
     }
 
+    /// The trees this transaction swapped in or created, which a rollback replaces whole.
+    fn swapped_trees(&self) -> BTreeSet<PathBuf> {
+        self.swaps
+            .iter()
+            .filter(|handle| !matches!(handle.kind, SwapHandleKind::DisplacedForRemoval { .. }))
+            .map(|handle| handle.target.clone())
+            .collect()
+    }
+
+    /// Records what puts the bin target `path` back before `fix_bin_target` changes it, unless
+    /// it lies in a tree in `swapped` (a rollback replaces that whole) or stays as it is.
+    fn guard_bin_target(
+        &mut self,
+        path: &Path,
+        swapped: &BTreeSet<PathBuf>,
+        umask: Umask,
+    ) -> Result<(), FastPathError> {
+        if path.ancestors().any(|dir| swapped.contains(dir)) {
+            return Ok(());
+        }
+        let restore = match crate::bin_links::bin_target_fix(path, umask)? {
+            crate::bin_links::BinTargetFix::None => return Ok(()),
+            crate::bin_links::BinTargetFix::Chmod { mode } => FileRestore::Mode {
+                path: path.to_path_buf(),
+                mode,
+            },
+            crate::bin_links::BinTargetFix::Replace => {
+                let Some(parent) = path.parent() else {
+                    return Ok(());
+                };
+                let backup = in_place_temp(parent, IN_PLACE_OLD_MARKER);
+                fs::hard_link(path, &backup).map_err(|source| FastPathError::Io {
+                    operation: "hard_link",
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                FileRestore::Inode {
+                    path: path.to_path_buf(),
+                    backup,
+                }
+            }
+        };
+        self.restores.push(restore);
+        Ok(())
+    }
+
     fn commit(mut self, store: Option<&Store>, defer_delete: bool) -> Vec<OsString> {
+        for restore in self.restores.drain(..) {
+            if let FileRestore::Inode { backup, .. } = restore {
+                let _ = fs::remove_file(backup);
+            }
+        }
         let mut parked = Vec::new();
         for handle in self.swaps.drain(..) {
             if defer_delete
@@ -6082,15 +6954,394 @@ fn should_detach_delete(displaced: &Path) -> bool {
 
 impl Drop for PublishTransaction<'_> {
     fn drop(&mut self) {
+        for restore in self.restores.drain(..).rev() {
+            if restore.restore().is_err() {
+                PUBLICATION.store(PUBLICATION_INCOMPLETE, Ordering::SeqCst);
+            }
+        }
         for handle in self.swaps.drain(..).rev() {
-            let _ = self.materializer.rollback_swap(handle);
+            if self.materializer.rollback_swap(handle).is_err() {
+                PUBLICATION.store(PUBLICATION_INCOMPLETE, Ordering::SeqCst);
+            }
         }
     }
+}
+
+/// What a `fast-path` process's runs left in the live trees so far: nothing, a publication begun
+/// (and committed, or rolled back), or a rollback that failed.
+static PUBLICATION: AtomicU8 = AtomicU8::new(PUBLICATION_UNTOUCHED);
+const PUBLICATION_UNTOUCHED: u8 = 0;
+const PUBLICATION_BEGUN: u8 = 1;
+const PUBLICATION_INCOMPLETE: u8 = 2;
+
+/// Asked once, before a run first changes a live tree (see [`set_publication_listener`]).
+static PUBLICATION_LISTENER: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+
+/// What a run that returned an error left in the live trees ([`publication_outcome`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationOutcome {
+    /// The run changed no live tree.
+    Untouched,
+    /// The run changed live trees and then put back everything it changed.
+    RolledBack,
+    /// A rollback failed: a live tree may hold part of the update.
+    Incomplete,
+}
+
+/// Installs the process's publication listener, which runs once, just before a run first swaps,
+/// moves aside or replaces anything in a live `node_modules`, and says whether the run may (the
+/// hook's post-resolve run asks the hook, which then never ends the run). A run it refuses
+/// returns an error before it changes anything. Returns `false` when one is already installed.
+pub fn set_publication_listener(listener: Box<dyn Fn() -> bool + Send + Sync>) -> bool {
+    PUBLICATION_LISTENER.set(listener).is_ok()
+}
+
+/// What this process's runs left in the live trees, read once a run returned an error: every
+/// error a run returns after it began publishing comes before it commits, and the run rolls back
+/// everything it changed first.
+pub fn publication_outcome() -> PublicationOutcome {
+    match PUBLICATION.load(Ordering::SeqCst) {
+        PUBLICATION_UNTOUCHED => PublicationOutcome::Untouched,
+        PUBLICATION_BEGUN => PublicationOutcome::RolledBack,
+        _ => PublicationOutcome::Incomplete,
+    }
+}
+
+/// Marks the start of a publication, before a run's first change to a live tree under `cwd`.
+/// Fails, leaving the trees untouched, when the publication listener refuses.
+fn begin_publication(cwd: &Path) -> Result<(), FastPathError> {
+    if PUBLICATION
+        .compare_exchange(
+            PUBLICATION_UNTOUCHED,
+            PUBLICATION_BEGUN,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_ok()
+        && let Some(listener) = PUBLICATION_LISTENER.get()
+        && !listener()
+    {
+        PUBLICATION.store(PUBLICATION_UNTOUCHED, Ordering::SeqCst);
+        return Err(FastPathError::Io {
+            operation: "begin_publication",
+            path: cwd.to_path_buf(),
+            source: io::Error::other("the hook ended the run before it published"),
+        });
+    }
+    Ok(())
+}
+
+/// Test-only fault injection for in-place publication, in debug builds only, as
+/// `NPM_REFLINK_TEST_FAULT` names it: `in-place-hidden-lockfile` fails the Hidden Lockfile's swap
+/// (the run rolls back), and `in-place-committed` exits the process with status 86 right after the
+/// commit, without running destructors, as a kill would. Release builds have no such variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InPlaceFault {
+    HiddenLockfile,
+    Committed,
+}
+
+fn in_place_fault(fault: InPlaceFault) -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    let name = match fault {
+        InPlaceFault::HiddenLockfile => "in-place-hidden-lockfile",
+        InPlaceFault::Committed => "in-place-committed",
+    };
+    std::env::var_os("NPM_REFLINK_TEST_FAULT").is_some_and(|raw| raw == name)
+}
+
+/// After an in-place commit: exits as [`InPlaceFault::Committed`] says.
+fn in_place_committed_fault() {
+    if in_place_fault(InPlaceFault::Committed) {
+        // Exit code the fault-injection tests look for.
+        std::process::exit(86);
+    }
+}
+
+/// Swaps the Hidden Lockfile `content` into `root_nm` inside `publish_tx`, so a rollback puts the
+/// previous one back (or removes the new one).
+fn publish_hidden_lockfile_in(
+    materializer: &dyn PackageMaterializer,
+    publish_tx: &mut PublishTransaction<'_>,
+    root_nm: &Path,
+    content: &str,
+    umask: Umask,
+) -> Result<PathBuf, FastPathError> {
+    let hidden_path = root_nm.join(HIDDEN_LOCKFILE_NAME);
+    let tmp_hidden = in_place_temp(root_nm, IN_PLACE_TMP_MARKER);
+    let staged = write_hidden_lockfile(&tmp_hidden, content, umask).and_then(|()| {
+        if in_place_fault(InPlaceFault::HiddenLockfile) {
+            return Err(FastPathError::Io {
+                operation: "stage_swap",
+                path: hidden_path.clone(),
+                source: io::Error::other("injected fault (NPM_REFLINK_TEST_FAULT)"),
+            });
+        }
+        materializer
+            .stage_swap(&tmp_hidden, &hidden_path, false, None)
+            .map_err(|source| FastPathError::Io {
+                operation: "stage_swap",
+                path: hidden_path.clone(),
+                source,
+            })
+    });
+    match staged {
+        Ok(handle) => {
+            publish_tx.push(handle);
+            Ok(hidden_path)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_hidden);
+            Err(err)
+        }
+    }
+}
+
+/// [`relink_bins`] inside `publish_tx`: moves aside whatever is at the path of each `.bin` entry it
+/// links and records each entry it creates, so a rollback puts every `.bin` folder back as it was.
+/// Returns the paths it moved aside.
+fn relink_bins_in(
+    cwd: &Path,
+    bins: &[PlannedBinLink],
+    umask: Umask,
+    created: &mut CreatedDirs,
+    publish_tx: &mut PublishTransaction<'_>,
+) -> Result<BTreeSet<PathBuf>, FastPathError> {
+    let mut links: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut asides = BTreeSet::new();
+    let pending = crate::bin_links::bins_to_relink(cwd, bins)?;
+    // `relink_bins` fixes the target of each link it creates, which may be a file of a kept
+    // package or workspace that no rollback of a swap puts back. Any bin at the path of a pending
+    // one may end up linked.
+    if !pending.is_empty() {
+        let swapped = publish_tx.swapped_trees();
+        let pending_links: BTreeSet<&str> = pending
+            .iter()
+            .map(|bin| bin.link_rel_path.as_str())
+            .collect();
+        let mut guarded = BTreeSet::new();
+        for bin in bins
+            .iter()
+            .filter(|bin| pending_links.contains(bin.link_rel_path.as_str()))
+        {
+            let target = bin.target_path(cwd);
+            if guarded.insert(target.clone()) && fs::metadata(&target).is_ok() {
+                publish_tx.guard_bin_target(&target, &swapped, umask)?;
+            }
+        }
+    }
+    for bin in pending {
+        let link = join_posix(cwd, &bin.link_rel_path);
+        if links.contains_key(&link) {
+            continue;
+        }
+        let bin_dir = join_posix(cwd, &bin.bin_dir_rel);
+        created.ensure(&bin_dir, umask)?;
+        match fs::symlink_metadata(&link) {
+            Ok(_) => {
+                let aside = in_place_temp(&bin_dir, IN_PLACE_OLD_MARKER);
+                fs::rename(&link, &aside).map_err(|source| FastPathError::Io {
+                    operation: "rename",
+                    path: link.clone(),
+                    source,
+                })?;
+                publish_tx.push(SwapHandle {
+                    target: link.clone(),
+                    kind: SwapHandleKind::DisplacedForRemoval {
+                        displaced: aside.clone(),
+                    },
+                });
+                asides.insert(aside);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(FastPathError::Io {
+                    operation: "symlink_metadata",
+                    path: link,
+                    source,
+                });
+            }
+        }
+        links.insert(link, bin_dir);
+    }
+    let relinked = relink_bins(cwd, bins, umask);
+    // Every entry at those paths now is one `relink_bins` created, even when it then failed.
+    for (link, bin_dir) in links {
+        if fs::symlink_metadata(&link).is_ok() {
+            publish_tx.push(SwapHandle {
+                target: link,
+                kind: SwapHandleKind::Created {
+                    staging: in_place_temp(&bin_dir, IN_PLACE_TMP_MARKER),
+                },
+            });
+        }
+    }
+    relinked?;
+    Ok(asides)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_lockfile_payload_splits_the_tree_facts_off_the_lockfile() {
+        let plain = ResolvedLockfile::parse("{\"lockfileVersion\": 3}\n").unwrap();
+        assert_eq!(&*plain.text, "{\"lockfileVersion\": 3}\n");
+        assert!(plain.manifest_integrity.is_empty() && plain.inert.is_empty());
+
+        let facts = ResolvedLockfile::parse(
+            "{}\n\0{\"manifestIntegrity\":{\"node_modules/a\":\"sha512-a\"},\"inert\":[\"node_modules/@esbuild/aix-ppc64\"]}",
+        )
+        .unwrap();
+        assert_eq!(&*facts.text, "{}\n");
+        assert_eq!(
+            facts.manifest_integrity,
+            BTreeMap::from([("node_modules/a".to_owned(), "sha512-a".to_owned())])
+        );
+        assert_eq!(
+            facts.inert,
+            BTreeSet::from(["node_modules/@esbuild/aix-ppc64".to_owned()])
+        );
+        let ordered = ResolvedLockfile::parse(
+            "{}\0{\"depOrder\":{\"node_modules/form-data\":{\"dependencies\":[\"hasown\",\"asynckit\"],\"peerDependenciesMeta\":[\"x\"]}}}",
+        )
+        .unwrap();
+        assert_eq!(
+            ordered.dep_order.get("node_modules/form-data"),
+            Some(&crate::linked::ManifestKeyOrder {
+                dependencies: vec!["hasown".to_owned(), "asynckit".to_owned()],
+                peer_dependencies_meta: vec!["x".to_owned()],
+                ..Default::default()
+            })
+        );
+        assert!(
+            ResolvedLockfile::parse("{}\0{\"depOrder\":{\"a\":{\"devDependencies\":[]}}}").is_err(),
+            "an unknown dependency map means the hook and binary disagree"
+        );
+        assert_eq!(
+            ResolvedLockfile::parse("{}\0{}").unwrap().text.as_ref(),
+            "{}",
+            "every fact is optional"
+        );
+        assert!(ResolvedLockfile::parse("{}\0[1]").is_err());
+        assert!(ResolvedLockfile::parse("{}\0").is_err());
+        assert!(
+            ResolvedLockfile::parse("{}\0{\"node_modules/a\":\"sha512-a\"}").is_err(),
+            "an unknown fact means the hook and binary disagree"
+        );
+    }
+
+    #[test]
+    fn plans_any_checks_planned_packages_and_linked_store_sources() {
+        const SRI: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let lock_raw = format!(
+            r#"{{"name":"p","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{{
+  "":{{"name":"p","version":"1.0.0","dependencies":{{"a":"^1.0.0"}},"optionalDependencies":{{"plat":"^1.0.0"}}}},
+  "node_modules/a":{{"version":"1.0.0","resolved":"https://registry.npmjs.org/a/-/a-1.0.0.tgz","integrity":"{SRI}"}},
+  "node_modules/plat":{{"version":"1.0.0","resolved":"https://registry.npmjs.org/plat/-/plat-1.0.0.tgz","integrity":"{SRI}","optional":true,"os":["linux"]}}
+}}}}"#
+        );
+        let lock = crate::lockfile::Lockfile::parse(&lock_raw).unwrap();
+        let manifests = crate::lockfile::ProjectManifests {
+            root_format: Default::default(),
+            root: crate::lockfile::Manifest::parse(
+                r#"{"name":"p","version":"1.0.0","dependencies":{"a":"^1.0.0"},"optionalDependencies":{"plat":"^1.0.0"}}"#,
+            )
+            .unwrap()
+            .into_owned(),
+            workspaces: BTreeMap::new(),
+        };
+        let cfg = NpmConfig::new(crate::eligibility::Platform::new(
+            "darwin",
+            "arm64",
+            None::<String>,
+        ));
+        let Eligibility::Eligible(mut plan) =
+            Eligibility::evaluate("install", &[], &cfg, &lock, &manifests)
+        else {
+            panic!("expected eligible");
+        };
+        let set = |paths: &[&str]| -> BTreeSet<String> {
+            paths.iter().map(|p| (*p).to_owned()).collect()
+        };
+        assert!(!plans_any(&plan, &set(&[])));
+        assert!(plans_any(&plan, &set(&["node_modules/a"])));
+        assert!(
+            !plans_any(&plan, &set(&["node_modules/plat"])),
+            "Arborist marks a Linux-only optional package inert on macOS, and the plan leaves it out"
+        );
+
+        plan.linked = Some(Box::new(crate::linked::LinkedPlanMeta {
+            store_containers: BTreeSet::new(),
+            source_lockfile_paths: BTreeMap::from([(
+                "node_modules/.store/a@1.0.0-x/node_modules/a".to_owned(),
+                "node_modules/a".to_owned(),
+            )]),
+            store_node_modules_dirs: BTreeMap::new(),
+            store_links: BTreeSet::new(),
+            store_package_link_paths: BTreeMap::new(),
+            workspaces: BTreeMap::new(),
+            shared_source_paths: BTreeMap::from([(
+                "node_modules/.store/a@1.0.0-x/node_modules/a".to_owned(),
+                set(&["node_modules/x/node_modules/a"]),
+            )]),
+            store_integrity: BTreeMap::new(),
+        }));
+        assert!(plans_any(&plan, &set(&["node_modules/a"])));
+        assert!(plans_any(&plan, &set(&["node_modules/x/node_modules/a"])));
+        assert!(!plans_any(
+            &plan,
+            &set(&["node_modules/.store/a@1.0.0-x/node_modules/a"])
+        ));
+    }
+
+    #[test]
+    fn store_integrity_comes_from_the_manifest_of_the_store_package_source() {
+        const A: &str = "node_modules/.store/a@1.0.0-x/node_modules/a";
+        const B: &str = "node_modules/.store/b@1.0.0-y/node_modules/b";
+        let mut linked = crate::linked::LinkedPlanMeta {
+            store_containers: BTreeSet::new(),
+            source_lockfile_paths: BTreeMap::from([
+                (A.to_owned(), "node_modules/a".to_owned()),
+                (B.to_owned(), "node_modules/b".to_owned()),
+            ]),
+            store_node_modules_dirs: BTreeMap::new(),
+            store_links: BTreeSet::new(),
+            store_package_link_paths: BTreeMap::new(),
+            workspaces: BTreeMap::new(),
+            shared_source_paths: BTreeMap::from([(
+                B.to_owned(),
+                BTreeSet::from(["node_modules/x/node_modules/b".to_owned()]),
+            )]),
+            store_integrity: BTreeMap::new(),
+        };
+        let manifests = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+
+        fill_store_integrity(&mut linked, &manifests(&[("node_modules/a", "sha512-a")]));
+        assert_eq!(
+            linked.store_integrity,
+            BTreeMap::from([(A.to_owned(), "sha512-a".to_owned())])
+        );
+        // Only the copy npm builds the store package from decides.
+        fill_store_integrity(
+            &mut linked,
+            &manifests(&[("node_modules/x/node_modules/b", "sha512-b")]),
+        );
+        assert!(linked.store_integrity.is_empty());
+        fill_store_integrity(&mut linked, &manifests(&[("node_modules/b", "sha512-b")]));
+        assert_eq!(
+            linked.store_integrity,
+            BTreeMap::from([(B.to_owned(), "sha512-b".to_owned())])
+        );
+    }
 
     #[test]
     fn npm12_skips_linked_workspace_scripts_unless_all_scripts_are_allowed() {
@@ -6198,6 +7449,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
         let url_a = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
         let url_b = "https://registry.npmjs.org/b/-/b-1.0.0.tgz";
@@ -6401,6 +7653,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
         let deprecation = |id: &str, message: &str| Deprecation {
             id: id.to_owned(),
@@ -6486,6 +7739,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
         let run = |location: &str, cwd_rel: &str, events: &[LifecycleEvent]| NodeScriptInfo {
             location: location.to_owned(),
@@ -6635,6 +7889,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
 
         let roots = collect_top_nm_roots(&plan);
@@ -6674,6 +7929,276 @@ mod tests {
         // Real package directory -> existing tree.
         fs::create_dir(nm.join("left-pad")).unwrap();
         assert!(dir_has_existing_tree(&nm));
+    }
+
+    /// An in-place update relinks the bins of a kept workspace and a kept package, which
+    /// rewrites the workspace script's CRLF hashbang and marks both scripts executable, and then
+    /// fails at the Hidden Lockfile. The rollback puts back the `.bin` entries and each script's
+    /// bytes, mode and inode. A package the run swapped in is left to the swap's rollback, so no
+    /// backup is made inside it. A commit keeps the fixed scripts and removes the backups.
+    #[cfg(unix)]
+    #[test]
+    fn rollback_restores_bin_targets_outside_swapped_trees() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        /// Swaps and removals as plain renames; the Hidden Lockfile's swap fails when `fail`.
+        struct Renames {
+            fail: bool,
+        }
+
+        impl PackageMaterializer for Renames {
+            fn materialize_package(
+                &self,
+                _entry: &StoreEntry,
+                _dst: &Path,
+                _mutable: bool,
+                _npm_umask: Umask,
+            ) -> io::Result<()> {
+                unreachable!()
+            }
+            fn copy_for_ingestion(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
+                unreachable!()
+            }
+            fn create_staging(&self, _target: &Path) -> io::Result<PathBuf> {
+                unreachable!()
+            }
+            fn acquire_project_lock(&self, _root_target: &Path) -> io::Result<Box<dyn Send>> {
+                unreachable!()
+            }
+            fn stage_swap(
+                &self,
+                staging: &Path,
+                target: &Path,
+                _preserve_dot_entries: bool,
+                _touch_after_preserve: Option<&str>,
+            ) -> io::Result<SwapHandle> {
+                if self.fail {
+                    return Err(io::Error::other("Hidden Lockfile swap failed"));
+                }
+                fs::rename(staging, target)?;
+                Ok(SwapHandle {
+                    target: target.to_path_buf(),
+                    kind: SwapHandleKind::Created {
+                        staging: staging.to_path_buf(),
+                    },
+                })
+            }
+            fn stage_remove(
+                &self,
+                _target: &Path,
+                _preserve_dot_entries: bool,
+            ) -> io::Result<Option<SwapHandle>> {
+                unreachable!()
+            }
+            fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
+                match handle.kind {
+                    SwapHandleKind::DisplacedForRemoval { displaced } => fs::remove_file(displaced),
+                    _ => Ok(()),
+                }
+            }
+            fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+                match handle.kind {
+                    SwapHandleKind::Created { .. } => {
+                        if fs::symlink_metadata(&handle.target)?.is_dir() {
+                            fs::remove_dir_all(&handle.target)
+                        } else {
+                            fs::remove_file(&handle.target)
+                        }
+                    }
+                    SwapHandleKind::DisplacedForRemoval { displaced } => {
+                        fs::rename(displaced, &handle.target)
+                    }
+                    SwapHandleKind::Replaced { .. } => unreachable!(),
+                }
+            }
+            fn abort_staging(&self, _staging: &Path) -> io::Result<()> {
+                unreachable!()
+            }
+            fn sweep_stale_siblings(&self, _target: &Path) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn umask(&self) -> Umask {
+                Umask::new(0o022)
+            }
+        }
+
+        const CRLF: &[u8] = b"#!/usr/bin/env node\r\nconsole.log('ws');\r\n";
+        // `fix-bin.js` rewrites only the hashbang line.
+        const FIXED_CRLF: &[u8] = b"#!/usr/bin/env node\nconsole.log('ws');\r\n";
+        const LF: &[u8] = b"#!/usr/bin/env node\nconsole.log('kept');\n";
+        let umask = Umask::new(0o022);
+        let bin = |name: &str, node_path: &str, workspace: Option<&str>| PlannedBinLink {
+            link_rel_path: format!("node_modules/.bin/{name}"),
+            bin_dir_rel: "node_modules/.bin".to_owned(),
+            symlink_target: format!("../{}/cli.js", &node_path["node_modules/".len()..]),
+            node_path: node_path.to_owned(),
+            target_rel_in_pkg: "cli.js".to_owned(),
+            workspace_target: workspace.map(str::to_owned),
+            store_target: None,
+        };
+        let bins = [
+            bin("ws-tool", "node_modules/ws", Some("packages/ws")),
+            bin("kept", "node_modules/kept", None),
+            bin("fresh", "node_modules/fresh", None),
+        ];
+        let leftovers = |dir: &Path| -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".npm-reflink-"))
+                .collect()
+        };
+
+        for commit in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let cwd = tmp.path();
+            let nm = cwd.join("node_modules");
+            let ws = cwd.join("packages/ws");
+            for dir in [&ws, &nm.join(".bin"), &nm.join("kept"), &nm.join("fresh")] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            std::os::unix::fs::symlink("../packages/ws", nm.join("ws")).unwrap();
+            for (path, bytes) in [
+                (ws.join("cli.js"), CRLF),
+                (nm.join("kept/cli.js"), LF),
+                (nm.join("fresh/cli.js"), CRLF),
+            ] {
+                fs::write(&path, bytes).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            // A command a removed package declared: the relink replaces it.
+            std::os::unix::fs::symlink("../gone/cli.js", nm.join(".bin/ws-tool")).unwrap();
+            let ws_ino = fs::metadata(ws.join("cli.js")).unwrap().ino();
+
+            let m = Renames { fail: !commit };
+            let mut created = CreatedDirs {
+                dirs: Vec::new(),
+                armed: true,
+            };
+            let mut tx = PublishTransaction::new(&m);
+            // The run swapped `fresh` in: its rollback removes the package whole.
+            tx.push(SwapHandle {
+                target: nm.join("fresh"),
+                kind: SwapHandleKind::Created {
+                    staging: nm.join(".fresh-staging"),
+                },
+            });
+            relink_bins_in(cwd, &bins, umask, &mut created, &mut tx).unwrap();
+            for (path, bytes) in [
+                (ws.join("cli.js"), FIXED_CRLF),
+                (nm.join("kept/cli.js"), LF),
+                (nm.join("fresh/cli.js"), FIXED_CRLF),
+            ] {
+                assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o755,
+                    "{}",
+                    path.display()
+                );
+            }
+            assert_eq!(leftovers(&nm.join("fresh")), Vec::<String>::new());
+
+            let hidden = publish_hidden_lockfile_in(&m, &mut tx, &nm, "{}\n", umask);
+            if commit {
+                hidden.unwrap();
+                tx.commit(None, false);
+                assert_eq!(fs::read(ws.join("cli.js")).unwrap(), FIXED_CRLF);
+                assert_eq!(
+                    fs::read_link(nm.join(".bin/ws-tool")).unwrap(),
+                    Path::new("../ws/cli.js")
+                );
+            } else {
+                assert!(hidden.is_err());
+                drop(tx);
+                assert_eq!(
+                    fs::read_link(nm.join(".bin/ws-tool")).unwrap(),
+                    Path::new("../gone/cli.js"),
+                    "the replaced `.bin` entry is back"
+                );
+                assert!(fs::symlink_metadata(nm.join(".bin/kept")).is_err());
+                for (path, bytes) in [(ws.join("cli.js"), CRLF), (nm.join("kept/cli.js"), LF)] {
+                    assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+                    assert_eq!(
+                        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                        0o644,
+                        "{}",
+                        path.display()
+                    );
+                }
+                assert_eq!(fs::metadata(ws.join("cli.js")).unwrap().ino(), ws_ino);
+                assert!(!nm.join("fresh").exists());
+            }
+            for dir in [&ws, &nm.join("kept"), &nm.join(".bin"), &nm] {
+                assert_eq!(leftovers(dir), Vec::<String>::new(), "{}", dir.display());
+            }
+        }
+
+        // Rollback after creating the hardlink backup, before `fix_bin_target` replaces the
+        // target: both paths still name the same inode, so rollback must remove the backup
+        // instead of leaving it behind via POSIX no-op `rename(2)`.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("packages/ws");
+        fs::create_dir_all(&ws).unwrap();
+        let cli = ws.join("cli.js");
+        fs::write(&cli, CRLF).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
+        let cli_ino = fs::metadata(&cli).unwrap().ino();
+        let m = Renames { fail: true };
+        let mut tx = PublishTransaction::new(&m);
+        tx.guard_bin_target(&cli, &BTreeSet::new(), umask).unwrap();
+        assert_eq!(leftovers(&ws).len(), 1, "backup hardlink was created");
+        drop(tx);
+        assert_eq!(
+            leftovers(&ws),
+            Vec::<String>::new(),
+            "same-inode backup must be removed on rollback"
+        );
+        assert_eq!(fs::read(&cli).unwrap(), CRLF);
+        assert_eq!(fs::metadata(&cli).unwrap().ino(), cli_ino);
+        assert_eq!(
+            fs::metadata(&cli).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn mountinfo_detects_same_device_bind_mounts_and_escaped_paths() {
+        let mut mountinfo = b"\
+22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+94 22 8:1 /srv/raw /mnt/\xff/unrelated rw,relatime - ext4 /dev/sda1 rw
+95 22 8:1 /srv/nm /workspace/app/node_modules rw,relatime - ext4 /dev/sda1 rw
+96 22 8:1 /srv/nm2 /workspace/my\\040app/node_modules rw,relatime - ext4 /dev/sda1 rw
+97 22 8:1 /srv/other /workspace/app/node_modules_other rw,relatime - ext4 /dev/sda1 rw
+"
+        .to_vec();
+        mountinfo.extend_from_slice(
+            b"98 22 8:1 /srv/raw2 /workspace/\xfe/node_modules rw,relatime - ext4 /dev/sda1 rw\n",
+        );
+        assert!(mountinfo_has_mount_point(
+            &mountinfo,
+            Path::new("/workspace/app/node_modules")
+        ));
+        assert!(mountinfo_has_mount_point(
+            &mountinfo,
+            Path::new("/workspace/my app/node_modules")
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            assert!(mountinfo_has_mount_point(
+                &mountinfo,
+                Path::new(std::ffi::OsStr::from_bytes(b"/workspace/\xfe/node_modules"))
+            ));
+        }
+        assert!(!mountinfo_has_mount_point(
+            &mountinfo,
+            Path::new("/workspace/app")
+        ));
+        assert!(!mountinfo_has_mount_point(
+            &mountinfo,
+            Path::new("/workspace/other/node_modules")
+        ));
     }
 
     #[cfg(unix)]
@@ -6961,6 +8486,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
 
         let isolator = CopyIsolator {
@@ -7239,6 +8765,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
 
         let mut entry_by_path = BTreeMap::new();
@@ -7390,6 +8917,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
 
         let cli: BTreeSet<String> = ["cli.js".to_owned()].into_iter().collect();

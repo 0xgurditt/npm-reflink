@@ -11092,6 +11092,346 @@ assert.equal(canSkipLinkedLoadActual({ ...baseArb, path: '' }, {}), false);
     );
 }
 
+/// The post-resolve Fast-Path Install takes over only a plain local `npm install` whose resolved
+/// tree reify would install without saving `package.json`, trashing, extending, patching or
+/// reading bundles first, without an optional package that failed to load, and without the
+/// root's `dependencies` scripts. Its synthetic diff makes `reify-output.js` count exactly the
+/// Fast-Path's added, changed and removed packages. It passes on the inert nodes, which the
+/// Fast-Path's plan must leave out, and the manifest `_integrity` of the nodes Arborist resolved
+/// from a packument, which a linked Hidden Lockfile records.
+#[test]
+fn hook_post_resolve_guards_and_diff() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const {
+  postResolveOptionsDecline,
+  postResolveTreeDecline,
+  postResolveDiff,
+  postResolveTreeFacts,
+  postResolveNormalizeBins,
+  handOffQuickAudit,
+} = require(process.argv[1]);
+
+const env = { npm_command: 'install' };
+const arb = { path: '/p', options: { workspacesEnabled: true, workspaces: [] } };
+assert.equal(postResolveOptionsDecline(arb, {}, env), null);
+assert.equal(postResolveOptionsDecline(arb, { add: [] }, env), null);
+for (const [why, a, options, e] of [
+  ['no project path', { ...arb, path: '' }, {}, env],
+  ['npm ci', arb, {}, { npm_command: 'ci' }],
+  ['global install', arb, { global: true }, env],
+  ['dry run', { ...arb, options: { ...arb.options, dryRun: true } }, {}, env],
+  ['package-lock-only', arb, { packageLockOnly: true }, env],
+  ['packages named on the command line', arb, { add: ['x'] }, env],
+  ['packages removed', arb, { rm: ['x'] }, env],
+  ['update', arb, { update: true }, env],
+  ['workspace filter', { ...arb, options: { ...arb.options, workspaces: ['a'] } }, {}, env],
+  ['workspace filter', arb, { workspacesEnabled: false }, env],
+  ['json output', arb, { json: true }, env],
+  ['json output', arb, {}, { ...env, npm_config_json: 'true' }],
+  ['long output', arb, {}, { ...env, npm_config_long: 'true' }],
+  ['actual tree already loaded', { ...arb, actualTree: {} }, {}, env],
+]) {
+  assert.equal(postResolveOptionsDecline(a, options, e), why);
+}
+
+const node = (location, extra = {}) => ({
+  location,
+  name: location.slice(location.lastIndexOf('/') + 1),
+  packageName: location.slice(location.lastIndexOf('/') + 1),
+  version: '1.0.0',
+  children: new Map(),
+  package: {},
+  ...extra,
+});
+const makeTree = (nodes = [], pkg = {}, meta = {}) => {
+  const root = node('', { isProjectRoot: true, package: pkg, path: '/p' });
+  const inventory = new Map([['', root], ...nodes.map((n) => [n.location, n])]);
+  root.inventory = inventory;
+  root.meta = { filename: '/p/package-lock.json', ...meta };
+  return root;
+};
+const clean = makeTree([node('node_modules/a')]);
+assert.equal(postResolveTreeDecline({}, clean), null);
+assert.equal(postResolveTreeDecline({}, null), 'no ideal tree');
+assert.equal(postResolveTreeDecline({ explicitRequests: new Set(['a']) }, clean), 'explicit requests');
+assert.equal(postResolveTreeDecline({ [Symbol.for('resolvedAdd')]: [{}] }, clean), 'resolvedAdd');
+assert.equal(postResolveTreeDecline({ [Symbol.for('updateNames')]: ['a'] }, clean), 'updateNames');
+assert.equal(postResolveTreeDecline({ [Symbol.for('updateAll')]: true }, clean), 'updateAll');
+assert.equal(postResolveTreeDecline({ [Symbol.for('trashList')]: new Set(['/x']) }, clean), 'trash list');
+assert.equal(
+  postResolveTreeDecline({}, makeTree([], {}, { filename: '/p/npm-shrinkwrap.json' })),
+  'lockfile /p/npm-shrinkwrap.json',
+);
+assert.equal(
+  postResolveTreeDecline({}, makeTree([], {}, { packageExtensionsHash: 'h' })),
+  'manifest extensions',
+);
+const scripted = makeTree([], { scripts: { dependencies: 'x' } });
+assert.equal(postResolveTreeDecline({}, scripted), 'root dependencies scripts');
+assert.equal(postResolveTreeDecline({}, scripted, { ignoreScripts: true }), null);
+assert.equal(
+  postResolveTreeDecline({}, makeTree([], { scripts: { install: 'x' } })),
+  null,
+  'npm runs the root install scripts itself',
+);
+assert.equal(
+  postResolveTreeDecline({}, makeTree([node('node_modules/a', { inert: true, errors: [] })])),
+  null,
+  'a platform-inert optional package is the Fast-Path\'s to leave out',
+);
+assert.equal(
+  postResolveTreeDecline({}, makeTree([node('node_modules/a', { inert: true, errors: [new Error('E404')] })])),
+  'failed to load node_modules/a',
+);
+assert.equal(
+  postResolveTreeDecline({}, makeTree([node('node_modules/a', { patched: {} })])),
+  'extended node_modules/a',
+);
+const bundler = node('node_modules/b', { package: { bundleDependencies: ['c'] } });
+assert.equal(postResolveTreeDecline({}, makeTree([bundler])), 'bundled dependencies of node_modules/b');
+bundler.children.set('c', node('node_modules/b/node_modules/c', { inBundle: true }));
+assert.equal(postResolveTreeDecline({}, makeTree([bundler])), null);
+
+// `reify-output.js`: an ADD counts when its ideal node is in the actual tree's inventory (npm 11
+// and 12 also count a store node), a CHANGE and a REMOVE always.
+const a = node('node_modules/a');
+const b = node('node_modules/b', { version: '2.0.0' });
+const b1 = node('node_modules/x/node_modules/b', { version: '1.0.0' });
+const tree = makeTree([a, b, b1]);
+const count = (diff) => {
+  const out = { added: 0, changed: 0, removed: 0 };
+  for (const d of diff.children) {
+    if (d.action === 'REMOVE') out.removed++;
+    else if (d.action === 'CHANGE') out.changed++;
+    else if (tree.inventory.get(d.ideal.location) === d.ideal || (d.ideal.isInStore && !d.ideal.isLink)) out.added++;
+  }
+  return out;
+};
+const diff = postResolveDiff(
+  {
+    diff: {
+      added: ['node_modules/a', 'node_modules/.store/b@1.0.0-abc/node_modules/b', 'node_modules/.store/z@1.0.0-q/node_modules/z'],
+      changed: ['node_modules/b'],
+      removed: ['node_modules/gone', 'node_modules/@s/gone'],
+    },
+  },
+  tree,
+);
+assert.deepEqual(count(diff), { added: 3, changed: 1, removed: 2 });
+assert.equal(diff.children[0].ideal, a);
+assert.equal(diff.children[1].ideal, b1, 'a store package maps to the node of its version');
+assert.equal(diff.children[2].ideal.isInStore, true);
+assert.equal(diff.children[3].ideal, b);
+assert.equal(diff.children[3].actual.location, 'node_modules/b');
+assert.deepEqual(diff.removed.map((n) => n.name), ['gone', '@s/gone']);
+assert.equal(diff.ideal, tree);
+assert.equal(diff.filterSet.size, 0);
+assert.deepEqual(count(postResolveDiff({}, tree)), { added: 0, changed: 0, removed: 0 });
+
+const resolved = makeTree([
+  node('node_modules/fresh', { package: { _integrity: 'sha512-f' } }),
+  node('node_modules/locked', { package: {} }),
+  node('node_modules/ln', { isLink: true, package: { _integrity: 'sha512-l' } }),
+]);
+resolved.package._integrity = 'sha512-root';
+resolved.inventory.get('node_modules/locked').inert = true;
+assert.deepEqual(postResolveTreeFacts(resolved, { linked: true }), {
+  manifestIntegrity: { 'node_modules/fresh': 'sha512-f' },
+  inert: ['node_modules/locked'],
+});
+assert.deepEqual(postResolveTreeFacts(resolved), { inert: ['node_modules/locked'] });
+
+// A node resolved from a packument keeps its manifest's dependency order, which npm's linked
+// store keys follow; the lockfile sorts it (`Shrinkwrap.keyOrder` keys first). Only nodes whose
+// order differs are passed on, with every map they have.
+class Shrinkwrap {
+  static get keyOrder() {
+    return ['name', 'version'];
+  }
+}
+const ordered = makeTree([
+  node('node_modules/form-data', {
+    package: {
+      dependencies: { hasown: '^2', asynckit: '^0.4' },
+      peerDependenciesMeta: { x: { optional: true } },
+    },
+  }),
+  node('node_modules/sorted', { package: { dependencies: { a: '1', B: '1', c: '1' } } }),
+  node('node_modules/pref', { package: { dependencies: { name: '1', version: '1', a: '1' } } }),
+  node('node_modules/unpref', { package: { dependencies: { a: '1', name: '1' } } }),
+  node('node_modules/ln', { isLink: true, package: { dependencies: { b: '1', a: '1' } } }),
+  node('packages/ws', { isWorkspace: true, package: { dependencies: { b: '1', a: '1' } } }),
+], {}, { constructor: Shrinkwrap });
+assert.deepEqual(postResolveTreeFacts(ordered, { linked: true }), {
+  manifestIntegrity: {},
+  inert: [],
+  depOrder: {
+    'node_modules/form-data': {
+      dependencies: ['hasown', 'asynckit'],
+      peerDependenciesMeta: ['x'],
+    },
+    'node_modules/unpref': { dependencies: ['a', 'name'] },
+  },
+});
+assert.deepEqual(postResolveTreeFacts(ordered), { inert: [] });
+
+// `bin-links` normalizes the `bin` of each package reify links: the added and changed ones that
+// aren't links or top nodes.
+const normalize = (pkg) => {
+  pkg.bin = Object.fromEntries(Object.entries(pkg.bin).map(([k, v]) => [k, v.replace(/^\.\//, '')]));
+  return pkg;
+};
+const linkedBins = makeTree([
+  node('node_modules/added', { package: { bin: { a: './a.js' } } }),
+  node('node_modules/changed', { package: { bin: { c: './c.js' } } }),
+  node('node_modules/kept', { package: { bin: { k: './k.js' } } }),
+  node('node_modules/ln', { isLink: true, package: { bin: { l: './l.js' } } }),
+  node('node_modules/top', { isTop: true, package: { bin: { t: './t.js' } } }),
+  node('node_modules/none', { package: {} }),
+]);
+postResolveNormalizeBins(
+  {
+    diff: {
+      added: ['node_modules/added', 'node_modules/ln', 'node_modules/top', 'node_modules/none', 'node_modules/gone'],
+      changed: ['node_modules/changed'],
+    },
+  },
+  linkedBins,
+  normalize,
+);
+const binOf = (loc) => linkedBins.inventory.get(loc).package.bin;
+assert.deepEqual(binOf('node_modules/added'), { a: 'a.js' });
+assert.deepEqual(binOf('node_modules/changed'), { c: 'c.js' });
+assert.deepEqual(binOf('node_modules/kept'), { k: './k.js' });
+assert.deepEqual(binOf('node_modules/ln'), { l: './l.js' });
+assert.deepEqual(binOf('node_modules/top'), { t: './t.js' });
+assert.equal(binOf('node_modules/none'), undefined);
+
+// A declined post-resolve run hands its quick audit to reify's next `AuditReport.load` of the same
+// tree, once, instead of auditing again.
+let loads = 0;
+const AuditReport = { load: () => { loads++; return Promise.resolve('fresh'); } };
+const original = AuditReport.load;
+const pending = Promise.resolve('pending');
+handOffQuickAudit(AuditReport, resolved, pending);
+assert.notEqual(AuditReport.load(clean, {}), pending, 'another tree audits as before');
+assert.notEqual(AuditReport.load(resolved, { filterSet: new Set() }), pending, 'a filtered audit');
+assert.equal(loads, 2);
+assert.equal(AuditReport.load(resolved, {}), pending);
+assert.equal(loads, 2, 'no second request');
+assert.equal(AuditReport.load, original, 'restored after the hand-off');
+"#;
+
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");
+    let out = Command::new("node")
+        .args(["-e", SCRIPT])
+        .arg(&hook)
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "post-resolve helper test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+/// The post-resolve run asks before it first changes `node_modules`, and the hook's timeout may
+/// fire while that notice still waits unread on the pipe. The timeout then refuses the grant, so
+/// the notice read afterwards can't grant it. A notice read first grants and clears the timer, so
+/// the timeout can't end the run between its swaps. Withdrawing (as an oversized answer does)
+/// refuses a run not yet granted, and leaves a granted one alone.
+#[test]
+fn hook_post_resolve_grant_never_races_the_timeout() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const { postResolveGrant } = require(process.argv[1]);
+
+// Timers the test fires by hand.
+const fake = () => {
+  const pending = new Map();
+  let next = 0;
+  return {
+    setTimeout(fn) {
+      next += 1;
+      pending.set(next, fn);
+      return next;
+    },
+    clearTimeout(id) {
+      pending.delete(id);
+    },
+    fire() {
+      for (const [id, fn] of [...pending]) {
+        pending.delete(id);
+        fn();
+      }
+    },
+    get size() {
+      return pending.size;
+    },
+  };
+};
+const open = () => {
+  const timers = fake();
+  const log = [];
+  const gate = postResolveGrant({
+    timeout: 1000,
+    grant: () => log.push('grant'),
+    refuse: () => log.push('refuse'),
+    timers,
+  });
+  return { timers, log, gate };
+};
+
+// The timeout fires first, with the notice still unread: refused, and the notice can't grant.
+{
+  const { timers, log, gate } = open();
+  timers.fire();
+  assert.deepEqual(log, ['refuse']);
+  assert.equal(gate.timedOut, true);
+  assert.equal(gate.ask(), false);
+  assert.equal(gate.granted, false);
+  assert.deepEqual(log, ['refuse']);
+}
+
+// The notice comes first: granted once, the timer cleared, and nothing can refuse it after.
+{
+  const { timers, log, gate } = open();
+  assert.equal(gate.ask(), true);
+  assert.equal(timers.size, 0, 'the grant clears the timer');
+  timers.fire();
+  assert.equal(gate.ask(), true);
+  assert.equal(gate.withdraw(), false);
+  assert.deepEqual(log, ['grant']);
+  assert.equal(gate.timedOut, false);
+}
+
+// Withdrawn before it asks: never granted, and the timeout refuses nothing more.
+{
+  const { timers, log, gate } = open();
+  assert.equal(gate.withdraw(), true);
+  assert.equal(timers.size, 0);
+  assert.equal(gate.ask(), false);
+  assert.deepEqual(log, []);
+}
+"#;
+
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");
+    let out = Command::new("node")
+        .env_remove("NODE_OPTIONS")
+        .args(["-e", SCRIPT])
+        .arg(&hook)
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "post-resolve grant test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
 /// The linked `loadActual` skip reads the Hidden Lockfile only to prove npm's loader would not
 /// throw on it: a link to a missing target (`EMISSINGTARGET`), a link to a link, an unsupported
 /// `lockfileVersion` (`ELOCKFILEVERSION`), and any key or value shape npm 10.9 to 12.2 never

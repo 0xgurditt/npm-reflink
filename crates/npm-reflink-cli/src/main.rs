@@ -22,9 +22,10 @@ use npm_reflink_core::{
     eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir, group_reasons},
     fast_path::{
         DeferredTrash, FastPathOptions, FastPathResult, GitKeys, GitSession, GitSessionError,
-        PrefetchEvent, PrefetchSession, PublishedTree, SYNC_DELETE_ENV, all_reasons,
-        is_debug_enabled_in, rollback_publication, run_fast_path, run_fast_path_with_git_session,
-        run_fast_path_with_prefetch_session,
+        PrefetchEvent, PrefetchSession, PublicationOutcome, PublishedTree, ResolvedLockfile,
+        SYNC_DELETE_ENV, all_reasons, is_debug_enabled_in, publication_outcome,
+        rollback_publication, run_fast_path, run_fast_path_with_git_session,
+        run_fast_path_with_prefetch_session, set_publication_listener,
     },
     store::{Integrity, Store},
 };
@@ -249,17 +250,23 @@ struct FastPathArgs {
     /// then `{"fetched":true}` (with `"cacheOnly":true` when the round fetched packages without a
     /// SHA-512) once the round is fetched. It prints the answer of each later round as one JSON
     /// line. Closing `stdin` before a round is fetched ends the run as a fallback.
-    #[arg(long, conflicts_with_all = ["git_session", "git_keys_stdin"], requires = "prefetch")]
+    #[arg(
+        long,
+        conflicts_with_all = ["git_session", "git_keys_stdin"],
+        requires = "prefetch",
+        group = "staging_owner"
+    )]
     prefetch_session: bool,
 
-    /// The nonce the hook chose for this prefetch session's staging trees, 16 to 64 lowercase hex
-    /// digits (passed by `hook.cjs` with `--prefetch-session`). Each staging tree is then named
-    /// `<target>.npm-reflink-tmp-<pid>-<tag>` and announced as `{"notice":"staging","path":…}`
-    /// (relative to `--cwd`) before it is created, so the hook removes exactly those trees when
-    /// the run ends without cleaning up (a signal, a crash). Before the first swap of a live tree,
-    /// the run prints `{"notice":"publishing"}` and publishes only once the hook answers
+    /// The nonce the hook chose for this run's staging trees, 16 to 64 lowercase hex digits
+    /// (passed by `hook.cjs` with `--prefetch-session` or `--resolved-lockfile-stdin`). Each
+    /// staging tree is then named `<target>.npm-reflink-tmp-<pid>-<tag>` and announced as
+    /// `{"notice":"staging","path":…}` (relative to `--cwd`) before it is created, so the hook
+    /// removes exactly those trees when the run ends before it publishes without cleaning up (a
+    /// signal, a crash). With `--prefetch-session`, before the first swap of a live tree, the run
+    /// also prints `{"notice":"publishing"}` and publishes only once the hook answers
     /// `{"publish":true}` on `stdin`: the hook never ends a run that publishes.
-    #[arg(long, value_name = "HEX", requires = "prefetch_session", value_parser = parse_staging_tag)]
+    #[arg(long, value_name = "HEX", requires = "staging_owner", value_parser = parse_staging_tag)]
     staging_tag: Option<String>,
 
     /// When some registry packages are in neither the Package Store nor `_cacache`, or some Git
@@ -288,6 +295,21 @@ struct FastPathArgs {
     /// Package Store: leave those steps out.
     #[arg(long, requires = "progress_fd")]
     progress_resumed: bool,
+
+    /// Read from `stdin` the lockfile npm's Arborist resolved for this `npm install` and is about
+    /// to save, and install it in place of the project's `package-lock.json` (passed by `hook.cjs`
+    /// after `buildIdealTree`). Falls back on any dependency or workspace lifecycle script, leaves
+    /// the root's scripts and the lockfile to npm, and lists what changed in the answer's `diff`.
+    /// The lockfile comes as its length in bytes on a line of its own, then the bytes. Before its
+    /// first change to `node_modules`, the run prints `{"notice":"publishing"}` and changes it
+    /// only once the hook answers `{"publish":true}` on `stdin`; anything else, `stdin` closing
+    /// included, ends the run without changing it.
+    #[arg(
+        long,
+        conflicts_with_all = ["git_session", "git_keys_stdin", "prefetch_session"],
+        group = "staging_owner"
+    )]
+    resolved_lockfile_stdin: bool,
 
     /// Raw npm arguments passed after `--` (for example `-- --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -501,6 +523,7 @@ fn run_plan_all_reasons(
         debug: false,
         defer_delete: false,
         prefetch: false,
+        resolved_lockfile: None,
     };
     let reasons = all_reasons(&opts);
     let status = if reasons.is_empty() {
@@ -553,8 +576,49 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     } else {
         None
     };
+    let resolved_lockfile = if args.resolved_lockfile_stdin {
+        // `Stdin` buffers for the whole process, so the grant is read past the frame later.
+        let raw = match read_framed(&mut io::stdin().lock()) {
+            Ok(raw) => raw,
+            Err(err) => {
+                errln!("npm-reflink fast-path: cannot read the resolved lockfile: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match ResolvedLockfile::parse(&raw) {
+            Ok(resolved) => Some(Arc::new(resolved)),
+            Err(err) => {
+                errln!("npm-reflink fast-path: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let post_resolve = resolved_lockfile.is_some();
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let debug = is_debug_enabled_in(&resolved.env);
+    // The hook ends a post-resolve run only before it lets the run change `node_modules`, and
+    // fails the install when the run stops after that without putting everything back (see
+    // `runPostResolve` in `hook.cjs`).
+    if post_resolve {
+        set_publication_listener(Box::new(move || {
+            test_delay("NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS");
+            let asked = std::time::Instant::now();
+            let granted = ask_to_publish() && await_grant(&mut io::stdin().lock());
+            if debug {
+                errln!(
+                    "[npm-reflink] post-resolve: publication {} in {:.2}ms",
+                    if granted { "granted" } else { "refused" },
+                    asked.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            if granted {
+                test_delay("NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS");
+            }
+            granted
+        }));
+    }
     // Off the install's path: comparing the hook renders it, about half a millisecond.
     let hook_refresh = resolved.home.clone().and_then(|home| {
         let env: BTreeMap<String, String> = ["NODE_OPTIONS", "NPM_REFLINK_BIN"]
@@ -595,9 +659,20 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         git,
         defer_delete,
         prefetch: args.prefetch,
+        resolved_lockfile,
     };
 
-    let materializer = Materializer::new();
+    let mut materializer = Materializer::new();
+    // A post-resolve run's publication listener (above) gates its publication: the owner only
+    // names and announces its staging trees.
+    if post_resolve && let Some(tag) = &args.staging_tag {
+        materializer = materializer.with_staging_owner(Arc::new(SessionStagingOwner {
+            cwd: opts.cwd.clone(),
+            tag: tag.clone(),
+            debug,
+            gate: None,
+        }));
+    }
     let outcome = if args.git_session {
         let mut session = StdioGitSession {
             input: io::stdin().lock(),
@@ -611,10 +686,10 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
                 cwd: opts.cwd.clone(),
                 tag,
                 debug,
-                gate: Mutex::new(PublicationGate {
+                gate: Some(Mutex::new(PublicationGate {
                     grants,
                     granted: None,
-                }),
+                })),
             })),
             None => materializer,
         };
@@ -643,6 +718,17 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         }
         Err(err) => {
             errln!("npm-reflink fast-path internal error: {err}");
+            if post_resolve {
+                match publication_outcome() {
+                    PublicationOutcome::RolledBack => {
+                        return print_out("{\"notice\":\"rolledBack\"}\n", ExitCode::FAILURE);
+                    }
+                    PublicationOutcome::Incomplete => {
+                        errln!("npm-reflink fast-path: node_modules may hold part of the update");
+                    }
+                    PublicationOutcome::Untouched => {}
+                }
+            }
             ExitCode::FAILURE
         }
     }
@@ -732,6 +818,44 @@ impl<W: io::Write> StdioPrefetchSession<W> {
     }
 }
 
+/// Reads one frame of `--resolved-lockfile-stdin`: its length in bytes in decimal on a line of
+/// its own, then that many bytes of UTF-8. `stdin` stays open after it, for the hook's grant.
+fn read_framed(input: &mut impl io::BufRead) -> io::Result<String> {
+    let mut header = String::new();
+    input.read_line(&mut header)?;
+    let len: usize = header.trim_end_matches('\n').parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected a length line, got {header:?}"),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    let read = input.take(len as u64).read_to_end(&mut bytes)?;
+    if read != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("expected {len} bytes, got {read}"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// Prints `{"notice":"publishing"}`, which asks the hook to let the run publish.
+fn ask_to_publish() -> bool {
+    let mut out = io::stdout().lock();
+    out.write_all(b"{\"notice\":\"publishing\"}\n")
+        .and_then(|()| out.flush())
+        .is_ok()
+}
+
+/// Waits for the hook's answer to `{"notice":"publishing"}`: whether its next line on `input` is
+/// `{"publish":true}`. Anything else, `stdin` closing included, refuses.
+fn await_grant(input: &mut impl io::BufRead) -> bool {
+    let mut line = String::new();
+    matches!(input.read_line(&mut line), Ok(n) if n > 0)
+        && is_publication_grant(line.trim_end_matches('\n'))
+}
+
 /// Whether `line` is the hook's `{"publish":true}`, which lets a session publish.
 fn is_publication_grant(line: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(line).is_ok_and(|value| {
@@ -754,14 +878,16 @@ fn parse_staging_tag(raw: &str) -> Result<String, String> {
     }
 }
 
-/// The hook's side of a prefetch session's staging and publication (`--staging-tag`): announces
-/// each staging tree on `stdout` before it exists, and asks before the first swap.
+/// The hook's side of a run's staging and publication (`--staging-tag`): announces each staging
+/// tree on `stdout` before it exists, and in a prefetch session asks before the first swap.
 #[derive(Debug)]
 struct SessionStagingOwner {
     cwd: PathBuf,
     tag: String,
     debug: bool,
-    gate: Mutex<PublicationGate>,
+    /// A prefetch session's grant. `None` for a post-resolve run, whose publication listener
+    /// asks the hook before the run first changes a live tree (see `set_publication_listener`).
+    gate: Option<Mutex<PublicationGate>>,
 }
 
 #[derive(Debug)]
@@ -807,8 +933,10 @@ impl StagingOwner for SessionStagingOwner {
     }
 
     fn begin_publication(&self) -> io::Result<()> {
-        let mut gate = self
-            .gate
+        let Some(gate) = &self.gate else {
+            return Ok(());
+        };
+        let mut gate = gate
             .lock()
             .map_err(|_| io::Error::other("publication gate poisoned"))?;
         let granted = match gate.granted {
@@ -910,8 +1038,10 @@ fn delay_event_for_tests(event: &Result<PrefetchEvent, GitSessionError>) {
 ///   cleans up its staging trees.
 /// - `NPM_REFLINK_TEST_SESSION_FETCHED_DELAY_MS`: once the session staged the packages of a round
 ///   the hook reported fetched, before it plans again.
-/// - `NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS`: once the hook let the session publish, before
-///   its first swap.
+/// - `NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS`: once the hook let the session (or a
+///   `--resolved-lockfile-stdin` run) publish, before its first swap.
+/// - `NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS`: once a `--resolved-lockfile-stdin` run staged
+///   its packages, before it asks the hook to publish.
 fn test_delay(var: &str) {
     if !cfg!(debug_assertions) {
         return;
@@ -1055,6 +1185,30 @@ mod tests {
             assert!(parse_staging_tag(bad).is_err(), "{bad}");
         }
         assert!(parse_staging_tag(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn staging_tag_needs_a_prefetch_session_or_a_resolved_lockfile() {
+        let tag = "0123456789abcdef";
+        let parse = |flags: &[&str]| {
+            let mut argv = vec!["npm-reflink", "fast-path", "--cwd", "/tmp/project"];
+            argv.extend_from_slice(flags);
+            argv.extend_from_slice(&["--staging-tag", tag]);
+            Cli::try_parse_from(argv)
+        };
+        for flags in [
+            &["--prefetch", "--prefetch-session"][..],
+            &["--resolved-lockfile-stdin"][..],
+        ] {
+            let parsed = parse(flags).unwrap();
+            let Some(Command::FastPath(args)) = parsed.command else {
+                panic!("expected fast-path subcommand");
+            };
+            assert_eq!(args.staging_tag.as_deref(), Some(tag), "{flags:?}");
+        }
+        for flags in [&[][..], &["--prefetch"][..], &["--git-session"][..]] {
+            assert!(parse(flags).is_err(), "{flags:?}");
+        }
     }
 
     #[test]

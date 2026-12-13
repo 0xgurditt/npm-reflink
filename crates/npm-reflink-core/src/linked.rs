@@ -64,6 +64,16 @@ pub struct LinkedPlanMeta {
     /// Every non-extraneous workspace in the project, keyed by workspace relative path (e.g.
     /// `"packages/ws-a"`). Includes undeclared workspaces that have no root symlink on disk.
     pub workspaces: BTreeMap<String, LinkedWorkspaceMeta>,
+    /// Maps a store package location to the other hoisted lockfile paths that share its store key
+    /// (the same package, version and dependency subtree), beyond the one in
+    /// [`Self::source_lockfile_paths`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_source_paths: BTreeMap<String, BTreeSet<String>>,
+    /// The `integrity` the linked Hidden Lockfile records for a store package location. Empty
+    /// unless a post-resolve Fast-Path Install fills it from the nodes Arborist resolved from a
+    /// packument (see `ResolvedLockfile::manifest_integrity`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub store_integrity: BTreeMap<String, String>,
 }
 
 /// Workspace metadata needed for linked Hidden Lockfile formatting, no-op freshness checks, and
@@ -81,6 +91,28 @@ pub struct LinkedWorkspaceMeta {
     /// Logical link location used by Arborist's `rebuild.js` for workspace script ordering:
     /// `node_modules/<name>` when declared at root, or `<ws_rel>/node_modules/<name>` otherwise.
     pub rebuild_link_location: String,
+}
+
+/// The key order of a resolved node's dependency maps in Arborist's memory, where it differs
+/// from the lockfile's. A node Arborist resolved from a packument keeps its manifest's order
+/// (`hasown, asynckit, ...`), which orders its `edgesOut`, and so the depth-first walk of npm's
+/// store key, while the lockfile it saves sorts every map. A post-resolve Fast-Path Install
+/// therefore takes the order from the hook (see `ResolvedLockfile::dep_order`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManifestKeyOrder {
+    /// `dependencies` keys.
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    /// `optionalDependencies` keys.
+    #[serde(default)]
+    pub optional_dependencies: Vec<String>,
+    /// `peerDependencies` keys.
+    #[serde(default)]
+    pub peer_dependencies: Vec<String>,
+    /// `peerDependenciesMeta` keys.
+    #[serde(default)]
+    pub peer_dependencies_meta: Vec<String>,
 }
 
 /// Key order of the dependency maps inside a single `package.json` or `package-lock.json` entry.
@@ -281,6 +313,7 @@ impl GraphNode {
 pub(crate) fn build_linked_plan(
     mut hoisted: Plan,
     lockfile_raw: Option<&str>,
+    key_orders: Option<&BTreeMap<String, ManifestKeyOrder>>,
     lockfile: &Lockfile<'_>,
     manifests: &ProjectManifests<'_>,
     cwd: Option<&Path>,
@@ -334,7 +367,18 @@ pub(crate) fn build_linked_plan(
         })?;
 
     // Parse exact JSON key orders (and check for npm 12 `patched` lockfile entries).
-    let lock_orders = parse_lockfile_dep_orders(lockfile_raw);
+    let mut lock_orders = parse_lockfile_dep_orders(lockfile_raw);
+    for (loc, order) in key_orders.into_iter().flatten() {
+        let entry = lock_orders.entry(loc.clone()).or_default();
+        entry.dependencies.clone_from(&order.dependencies);
+        entry
+            .optional_dependencies
+            .clone_from(&order.optional_dependencies);
+        entry.peer_dependencies.clone_from(&order.peer_dependencies);
+        entry
+            .peer_dependencies_meta
+            .clone_from(&order.peer_dependencies_meta);
+    }
     for (loc, order) in &lock_orders {
         if order.has_patched {
             return Err(IneligibleReason::UnsupportedConfigOption {
@@ -856,6 +900,7 @@ pub(crate) fn build_linked_plan(
     // Materialize unique store packages (`isolated-reifier.js#L393-L401`).
     let mut store_containers: BTreeSet<String> = BTreeSet::new();
     let mut source_lockfile_paths: BTreeMap<String, String> = BTreeMap::new();
+    let mut shared_source_paths: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut store_node_modules_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut store_loc_by_key: BTreeMap<String, String> = BTreeMap::new();
     let mut store_node_by_key: BTreeMap<String, PlannedNode> = BTreeMap::new();
@@ -866,10 +911,16 @@ pub(crate) fn build_linked_plan(
             .get(&ext_id)
             .cloned()
             .unwrap_or_else(|| compute_store_key(ext_id, &nodes));
-        if store_loc_by_key.contains_key(&key) {
+        let gnode = &nodes[ext_id];
+        if let Some(location) = store_loc_by_key.get(&key) {
+            if let Some(idx) = gnode.hoisted_plan_idx {
+                shared_source_paths
+                    .entry(location.clone())
+                    .or_default()
+                    .insert(hoisted.nodes[idx].path.clone());
+            }
             continue;
         }
-        let gnode = &nodes[ext_id];
         let Some(hoisted_idx) = gnode.hoisted_plan_idx else {
             continue;
         };
@@ -1148,6 +1199,8 @@ pub(crate) fn build_linked_plan(
         store_links,
         store_package_link_paths,
         workspaces: workspaces_meta,
+        shared_source_paths,
+        store_integrity: BTreeMap::new(),
     }));
     Ok(hoisted)
 }

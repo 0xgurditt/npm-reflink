@@ -11276,6 +11276,24 @@ assert.deepEqual(postResolveTreeFacts(ordered, { linked: true }), {
 });
 assert.deepEqual(postResolveTreeFacts(ordered), { inert: [] });
 
+// A node loaded from the lockfile carries `hasInstallScript` itself; one resolved from a full
+// packument has its manifest's `scripts` instead, which reify replaces with the unpacked ones.
+// Only the first kind is passed on.
+const installScripts = makeTree([
+  node('node_modules/prebuilt', { package: { scripts: { install: 'node-gyp rebuild' } } }),
+  node('node_modules/locked', { package: { hasInstallScript: true } }),
+  node('node_modules/both', { package: { hasInstallScript: true, scripts: { install: 'x' } } }),
+  node('node_modules/unflagged', { package: { hasInstallScript: false } }),
+  node('node_modules/ln', { isLink: true, package: { hasInstallScript: true } }),
+  node('packages/ws', { isWorkspace: true, package: { hasInstallScript: true } }),
+]);
+assert.deepEqual(postResolveTreeFacts(installScripts, { linked: true }), {
+  manifestIntegrity: {},
+  inert: [],
+  flaggedInstallScript: ['node_modules/locked', 'node_modules/both'],
+});
+assert.deepEqual(postResolveTreeFacts(installScripts), { inert: [] });
+
 // `bin-links` normalizes the `bin` of each package reify links: the added and changed ones that
 // aren't links or top nodes.
 const normalize = (pkg) => {

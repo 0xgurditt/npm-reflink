@@ -887,13 +887,57 @@ fn npm10_toggle_ends_applied<'a>(
 }
 
 /// Whether `depValid` accepts the locked package at `loc` for `spec`, or `None` when `spec` is not
-/// a registry range, `*`, or `npm:` alias this module models (a tag, git, file or URL spec).
+/// a registry range, `*`, or `npm:` alias this module models (a tag, git, file or URL spec, or
+/// loose-only range syntax).
 pub(crate) fn registry_spec_valid(
     loc: &str,
     entry: &LockfilePackage<'_>,
     spec: &str,
 ) -> Option<bool> {
-    dep_valid(loc, entry, &parse_dep_spec(spec)?).ok()
+    let parsed = match parse_dep_spec(spec) {
+        Some(parsed) => parsed,
+        None => parse_loose_dep_spec(spec)?,
+    };
+    dep_valid(loc, entry, &parsed).ok()
+}
+
+/// [`parse_dep_spec`] for a range, plain or in an `npm:` alias, that parses only once
+/// [`without_loosely_dropped_alternatives`] removes what loose node-semver drops. `depValid` skips
+/// the version check only when the whole spec is a literal `*` (`fetchSpec === '*'`), so a `*`
+/// left by the drop stays a semver range, which rejects prereleases: `* || insiders` rejects
+/// `2.0.0-rc.1`.
+fn parse_loose_dep_spec(raw: &str) -> Option<DepSpec> {
+    let loose_range = |spec: &str| Range::parse(&without_loosely_dropped_alternatives(spec)?);
+    if let Some(prefix) = raw.get(..4).filter(|p| p.eq_ignore_ascii_case("npm:")) {
+        let (name, spec) = split_name_spec(&raw[prefix.len()..])?;
+        return Some(DepSpec::Alias {
+            name: name.to_owned(),
+            range: Some(loose_range(spec)?),
+        });
+    }
+    loose_range(raw).map(DepSpec::Range)
+}
+
+/// `depValid` tests a range with `loose: true`, and a loose node-semver `Range` drops each `||`
+/// alternative left with no comparator its `COMPARATORLOOSE` regex matches (`classes/range.js`
+/// `parseRange`, then `filter(c => c.length)`). A bare word of ASCII letters that doesn't start
+/// with `v`, `x` or `X` is such an alternative, as `insiders` in `>=3.0.0 || insiders`: no caret,
+/// tilde, x-range, star or hyphen rule rewrites it. Returns `raw` without those alternatives, or
+/// `None` when it has none or nothing else.
+fn without_loosely_dropped_alternatives(raw: &str) -> Option<String> {
+    let dropped = |alt: &str| {
+        let word = alt.trim();
+        !word.is_empty()
+            && word.bytes().all(|b| b.is_ascii_alphabetic())
+            && !word.starts_with(['v', 'x', 'X'])
+    };
+    let alternatives: Vec<&str> = raw.split("||").collect();
+    let kept: Vec<&str> = alternatives
+        .iter()
+        .copied()
+        .filter(|alt| !dropped(alt))
+        .collect();
+    (kept.len() < alternatives.len() && !kept.is_empty()).then(|| kept.join("||"))
 }
 
 /// Mirrors `depValid` (`workspaces/arborist/lib/dep-valid.js`) for registry specs. An alias must
@@ -1493,7 +1537,8 @@ fn parse_dep_spec(raw: &str) -> Option<DepSpec> {
     // `isAliasSpec` checks the untrimmed spec; `fromRegistry` trims it.
     if let Some(prefix) = raw.get(..4).filter(|p| p.eq_ignore_ascii_case("npm:")) {
         let (name, spec) = split_name_spec(&raw[prefix.len()..])?;
-        let range = if spec == "*" {
+        // `fromRegistry` trims the alias's own spec before `depValid` compares it with `*`.
+        let range = if spec.trim() == "*" {
             None
         } else {
             Some(Range::parse(spec)?)
@@ -2808,5 +2853,99 @@ mod tests {
         let mut aliased = hoisted_tree();
         aliased["node_modules/c"] = json!({ "name": "c-fork", "version": "2.1.0" });
         assert_eq!(edges(&aliased, json!({ "c": "npm:c-fork@^2" })), both);
+    }
+
+    /// `depValid` reads ranges loosely: `>=3.0.0 || insiders` is `>=3.0.0` to npm. Other syntax
+    /// this module can't read stays unchecked, so callers can hand it to npm.
+    #[test]
+    fn registry_spec_valid_drops_alternatives_loose_semver_drops() {
+        let entry = |version: &str| {
+            let raw = json!({
+                "lockfileVersion": 3,
+                "packages": { "node_modules/t": { "version": version } }
+            });
+            serde_json::to_string(&raw).expect("json")
+        };
+        let check = |version: &str, spec: &str| {
+            let raw = entry(version);
+            let lock = Lockfile::parse(&raw).expect("lockfile");
+            let packages = lock.packages.as_ref().expect("packages");
+            registry_spec_valid("node_modules/t", &packages["node_modules/t"], spec)
+        };
+        for (version, spec, valid) in [
+            ("4.3.3", ">=3.0.0 || insiders", Some(true)),
+            ("2.9.0", ">=3.0.0 || insiders", Some(false)),
+            ("2.0.0", "insiders || ^2.0.0 || next", Some(true)),
+            ("4.3.3", "npm:t@>=3.0.0 || insiders", Some(true)),
+            ("1.0.0", "* || insiders", Some(true)),
+            ("2.0.0", "npm:t@insiders || ^2.0.0", Some(true)),
+            ("1.0.0", "npm:t@insiders || ^2.0.0", Some(false)),
+            // A word alone is a tag; `v`, `x` and `X` start versions and x-ranges.
+            ("1.0.0", "insiders", None),
+            ("1.0.0", ">=1.0.0 || vnext", None),
+            ("1.0.0", ">=1.0.0 || xyz", None),
+            ("1.0.0", ">=1.0.0 || beta1", None),
+            ("1.0.0", ">=1.0.0 insiders", None),
+            ("19.0.0", "^019.0.0", None),
+            ("19.0.0", "^019.0.0 || insiders", None),
+        ] {
+            assert_eq!(check(version, spec), valid, "{version} for `{spec}`");
+        }
+    }
+
+    /// `depValid` skips the version check only when the spec is a literal `*` (`fetchSpec ===
+    /// '*'`). The `*` left after npm drops `insiders` from `* || insiders` is a semver range,
+    /// which rejects a prerelease. Each row is `depValid` from npm 10.9.11, 11.21.3 and 12.2.3
+    /// for `1.0.0`, `2.0.0-rc.1` and `4.3.3`.
+    #[test]
+    fn registry_spec_valid_keeps_literal_star_apart_from_wildcard_ranges() {
+        let check = |version: &str, spec: &str| {
+            let raw = json!({
+                "lockfileVersion": 3,
+                "packages": { "node_modules/t": { "version": version } }
+            });
+            let raw = serde_json::to_string(&raw).expect("json");
+            let lock = Lockfile::parse(&raw).expect("lockfile");
+            let packages = lock.packages.as_ref().expect("packages");
+            registry_spec_valid("node_modules/t", &packages["node_modules/t"], spec)
+        };
+        for (spec, npm) in [
+            ("*", "TTT"),
+            (" * ", "TTT"),
+            ("", "TTT"),
+            ("x", "TFT"),
+            ("X", "TFT"),
+            ("* || insiders", "TFT"),
+            ("insiders || *", "TFT"),
+            (" * || insiders ", "TFT"),
+            ("*||insiders", "TFT"),
+            ("x || insiders", "TFT"),
+            (">=0.0.0 || insiders", "TFT"),
+            ("* || insiders || next", "TFT"),
+            (">=1.0.0 || insiders", "TFT"),
+            (">=2.0.0-rc.0 || insiders", "FTT"),
+            ("^2.0.0-rc.0 || insiders", "FTF"),
+            ("2.0.0-rc.1 || insiders", "FTF"),
+            ("npm:t@*", "TTT"),
+            ("npm:t@* || insiders", "TFT"),
+            ("npm:t@insiders || *", "TFT"),
+            ("npm:t@x || insiders", "TFT"),
+            ("npm:t@", "TTT"),
+            ("npm:t", "TTT"),
+            ("npm:t@ * ", "TTT"),
+            ("npm:t@>=3.0.0 || insiders", "FFT"),
+            ("npm:t@>=2.0.0-rc.0 || insiders", "FTT"),
+        ] {
+            for (version, expected) in ["1.0.0", "2.0.0-rc.1", "4.3.3"]
+                .into_iter()
+                .zip(npm.chars())
+            {
+                assert_eq!(
+                    check(version, spec),
+                    Some(expected == 'T'),
+                    "{version} for `{spec}`"
+                );
+            }
+        }
     }
 }

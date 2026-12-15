@@ -794,6 +794,11 @@ pub struct FastPathResult {
     /// [`crate::engine_warnings`]). Empty when npm resolved the tree itself and logged them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
+    /// The warnings npm logs loading its config, in its order (see
+    /// [`crate::eligibility::ConfigWarning`]). The hook prints them only when npm doesn't load:
+    /// npm prints its own once it does. Empty when npm resolved the tree itself and logged them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_warnings: Vec<crate::eligibility::ConfigWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub published_trees: Vec<PublishedTree>,
     /// Dependencies in [`FastPathResult::script_plan`] whose built folder the hook may serve from,
@@ -1003,6 +1008,7 @@ impl FastPathResult {
             unreviewed_scripts,
             deprecations: Vec::new(),
             engine_warnings: plan.engine_warnings.clone(),
+            config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
             ignore_scripts: plan.ignore_scripts,
@@ -1051,6 +1057,7 @@ impl FastPathResult {
             unreviewed_scripts,
             deprecations: Vec::new(),
             engine_warnings: plan.engine_warnings.clone(),
+            config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
             ignore_scripts: plan.ignore_scripts,
@@ -1093,6 +1100,7 @@ impl FastPathResult {
             unreviewed_scripts: Vec::new(),
             deprecations: Vec::new(),
             engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
             ignore_scripts: false,
@@ -1246,9 +1254,9 @@ fn check_script_policy_preflight<S: ReasonSink>(
         sink.report(script_policy_reason(reason, None))?;
     }
 
-    // npm 11.20+ and 12+ emit `warnWorkspaceAllowScripts` when any non-root workspace declares
+    // npm 11.16+ emits `warnWorkspaceAllowScripts` when any non-root workspace declares
     // `allowScripts`; hand off to vanilla npm so the warning is preserved.
-    if npm_major >= 11
+    if policy.has_script_policy()
         && manifests
             .workspaces
             .values()
@@ -1736,8 +1744,10 @@ fn run_fast_path_inner(
         }
     };
     if opts.post_resolve() {
-        // npm's `buildIdealTree` logged them resolving this tree.
+        // npm's `buildIdealTree` logged them resolving this tree, and npm logged its config
+        // warnings starting the command.
         plan.engine_warnings.clear();
+        plan.config_warnings.clear();
     }
     progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
     progress::done(progress::StepKind::Plan, || {
@@ -4787,7 +4797,7 @@ fn build_noop_or_fallback(
                     }
                 }
                 PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
-                    if npm_major >= 11 =>
+                    if policy.has_script_policy() =>
                 {
                     let pkg_dir = opts.cwd.join(&node.path);
                     if !node.mutable && !pkg_dir.join("binding.gyp").is_file() {
@@ -7637,6 +7647,7 @@ mod tests {
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -8201,6 +8212,7 @@ mod tests {
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -8414,6 +8426,7 @@ mod tests {
             inert: Default::default(),
             deprecations,
             engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -8507,6 +8520,7 @@ mod tests {
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -8664,6 +8678,7 @@ mod tests {
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -9268,6 +9283,7 @@ mod tests {
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -9554,6 +9570,7 @@ mod tests {
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -9713,6 +9730,7 @@ mod tests {
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,

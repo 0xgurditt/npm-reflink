@@ -1748,6 +1748,7 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         serde_json::json!({ "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } })
             .to_string();
     let scoped_pub_manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(&scoped_pub_manifest).unwrap(),
         workspaces: BTreeMap::new(),
@@ -1815,6 +1816,7 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
     //    npm, the unflagged orphan already falls back as an entry npm may prune.
     let orphan_manifest = serde_json::json!({ "name": "app", "version": "1.0.0" }).to_string();
     let orphan_manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(&orphan_manifest).unwrap(),
         workspaces: BTreeMap::new(),
@@ -2123,6 +2125,7 @@ fn optional_set_prunes_transitive_optional_deps_and_preserves_shared_deps() {
 
     let lock = Lockfile::parse(lock_json).unwrap();
     let manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(pkg_json).unwrap(),
         workspaces: BTreeMap::new(),
@@ -2204,6 +2207,7 @@ fn required_incompatible_platform_and_dev_optional_omit_rules() {
 
     let lock = Lockfile::parse(lock_json).unwrap();
     let manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(pkg_json).unwrap(),
         workspaces: BTreeMap::new(),
@@ -2253,6 +2257,7 @@ fn rejects_file_tarball_remote_url_missing_integrity_sha1_and_accepts_custom_reg
     let base_pkg =
         r#"{ "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } }"#;
     let manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(base_pkg).unwrap(),
         workspaces: BTreeMap::new(),
@@ -3377,6 +3382,7 @@ fn version_qualified_major_overrides_match_real_npm_and_runtime_detection() {
         // must stay conservative, whereas `Some(12)` unambiguously matches `edge.rawSpec`.
         let lockfile = Lockfile::parse(&lock).unwrap();
         let manifests = ProjectManifests {
+            raw_text: BTreeMap::new(),
             root_format: Default::default(),
             root: npm_reflink_core::lockfile::Manifest::parse(pkg).unwrap(),
             workspaces: BTreeMap::new(),
@@ -4819,6 +4825,7 @@ fn legacy_peer_deps_validates_flags_pruning_overrides_and_optional_set() {
         let root = npm_reflink_core::lockfile::Manifest::parse(&pkg_s).unwrap();
         let parsed_lock = Lockfile::parse(&lock_s).unwrap();
         let manifests = ProjectManifests {
+            raw_text: BTreeMap::new(),
             root_format: Default::default(),
             root,
             workspaces: BTreeMap::new(),
@@ -5067,6 +5074,7 @@ fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
 
     const SHA: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
     let manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(
             r#"{ "name": "app", "version": "1.0.0",
@@ -5148,6 +5156,7 @@ fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
         .replace("node_modules/alias", "node_modules/@corp/alias");
     let scoped_alias = Lockfile::parse(&scoped_alias_raw).unwrap();
     let scoped_manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(
             r#"{ "name": "app", "version": "1.0.0",
@@ -5274,6 +5283,7 @@ fn bundled_dependencies_are_eligible_and_never_emit_false_missing_integrity() {
     .to_string();
     let lockfile = Lockfile::parse(&lock_json).unwrap();
     let manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: Manifest::parse(
             r#"{
@@ -6226,6 +6236,7 @@ fn optional_dependency_engine_mismatch_prunes_optional_set() {
     .to_string();
     let lock = Lockfile::parse(&lock_json).unwrap();
     let manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: root_manifest,
         workspaces: BTreeMap::new(),
@@ -6570,7 +6581,7 @@ fn gutenberg_extraneous_entries_are_left_out_on_npm_11_21_and_12() {
 }
 
 #[test]
-fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
+fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile_than_it_models() {
     let is_save_fallback = |decision: &Eligibility, needle: &str| {
         matches!(
             decision,
@@ -6610,8 +6621,18 @@ fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
         r#"{"name":"root","version":"1.0.0","license":"MIT","workspaces":["packages/a"],"dependencies":{"is-number":"7.0.0"}}"#,
     )
     .unwrap();
-    let decision = evaluate_extraneous_project(license.path(), "12.2.3", &["install"]);
-    assert!(is_save_fallback(&decision, "at the root"), "{decision:?}");
+    // npm saves the root entry from `package.json` along with the pruning.
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(license.path(), "12.2.3", &["install"])
+    else {
+        panic!("expected eligible with a root `license` npm saves");
+    };
+    let saved = plan.lockfile_save.unwrap().contents;
+    assert!(
+        saved.contains("\"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n"),
+        "{saved}"
+    );
+    assert!(!saved.contains("is-even"), "{saved}");
 
     // A workspace `package.json` npm would copy into its entry.
     let ws = TempDir::new().unwrap();
@@ -6621,10 +6642,16 @@ fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
         r#"{"name":"a","version":"1.0.0","scripts":{"postinstall":"node x.js"},"dependencies":{"kind-of":"6.0.3"}}"#,
     )
     .unwrap();
-    let decision = evaluate_extraneous_project(ws.path(), "12.2.3", &["install"]);
-    assert!(is_save_fallback(&decision, "at packages/a"), "{decision:?}");
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(ws.path(), "12.2.3", &["install"])
+    else {
+        panic!("expected eligible with a workspace install script npm saves");
+    };
+    let saved = plan.lockfile_save.unwrap().contents;
+    assert!(saved.contains(r#""hasInstallScript": true"#), "{saved}");
 
-    // A `directories.bin` without `bin`, which npm 11 and 12 expand from the files on disk.
+    // A `directories.bin` without `bin`, which npm 12 expands from the files on disk into the
+    // root entry it saves.
     let bin_dir = TempDir::new().unwrap();
     write_extraneous_project(bin_dir.path(), "");
     fs::write(
@@ -6632,8 +6659,18 @@ fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
         r#"{"name":"root","version":"1.0.0","directories":{"bin":"bin"},"workspaces":["packages/a"],"dependencies":{"is-number":"7.0.0"}}"#,
     )
     .unwrap();
-    let decision = evaluate_extraneous_project(bin_dir.path(), "12.2.3", &["install"]);
-    assert!(is_save_fallback(&decision, "at the root"), "{decision:?}");
+    fs::create_dir_all(bin_dir.path().join("bin")).unwrap();
+    fs::write(bin_dir.path().join("bin/tool"), "").unwrap();
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(bin_dir.path(), "12.2.3", &["install"])
+    else {
+        panic!("expected eligible with a root `directories.bin` npm expands");
+    };
+    let saved = plan.lockfile_save.unwrap().contents;
+    assert!(
+        saved.contains("\"bin\": {\n        \"tool\": \"bin/tool\"\n      }"),
+        "{saved}"
+    );
 
     // `bundleDependencies: true` expands into the dependency names in `package.json` key order,
     // which the check can't see.
@@ -7078,12 +7115,21 @@ fn unnormalized_bin_plans_fresh_vs_noop_saves_and_falls_back_on_unmodeled_shapes
         );
     }
 
-    // 6. Lockfile-save guards (`top_entry_rewrite`, `lockfile-version` conversion) fall back.
+    // 6. The save also writes the root entry from `package.json`; converting the lockfile to
+    //    another `lockfile-version` falls back.
     let d_drift = make_dir(r#"{"vitest": "./vitest.mjs"}"#, "", r#","license":"MIT""#);
-    assert!(matches!(
-        eval(d_drift.path(), &["install"]),
-        Eligibility::Ineligible(IneligibleReason::UnnormalizedBin { .. })
-    ));
+    let Eligibility::Eligible(plan_drift) = eval(d_drift.path(), &["install"]) else {
+        panic!("expected eligible with a root `license` npm saves");
+    };
+    let saved_drift = plan_drift.lockfile_save.unwrap().contents;
+    assert!(
+        saved_drift.contains("\"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n"),
+        "{saved_drift}"
+    );
+    assert!(
+        saved_drift.contains(r#""vitest": "vitest.mjs""#),
+        "{saved_drift}"
+    );
     fs::write(d1.path().join(".npmrc"), "lockfile-version=2\n").unwrap();
     assert!(matches!(
         eval(d1.path(), &["install"]),
@@ -7263,20 +7309,27 @@ fn npm_install_reformats_lockfile_to_package_json_format_and_falls_back_when_uns
     );
     fs::remove_file(dir.path().join(".npmrc")).unwrap();
 
-    // 2. Root `package.json` metadata drift that npm would also write on save.
+    // 2. Root `package.json` metadata drift: npm writes it into the re-saved lockfile.
     fs::write(
         dir.path().join("package.json"),
         "{\r\n  \"name\": \"fmt-app\",\r\n  \"version\": \"1.0.0\",\r\n  \"license\": \"MIT\",\r\n  \"dependencies\": {\r\n    \"is-number\": \"7.0.0\"\r\n  }\r\n}\r\n",
     )
     .unwrap();
-    let decision = evaluate_extraneous_project(dir.path(), "11.21.3", &["install"]);
-    assert!(
-        matches!(
-            decision,
-            Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { ref detail })
-                if detail.contains("at the root")
-        ),
-        "{decision:?}"
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(dir.path(), "11.21.3", &["install"])
+    else {
+        panic!("expected eligible with a root `license` npm saves");
+    };
+    assert_eq!(
+        plan.noop_lockfile_save.as_deref().map(|s| s.contents.as_str()),
+        Some(
+            lock_crlf
+                .replace(
+                    "\"version\": \"1.0.0\",\r\n      \"dependencies\"",
+                    "\"version\": \"1.0.0\",\r\n      \"license\": \"MIT\",\r\n      \"dependencies\"",
+                )
+                .as_str()
+        )
     );
     fs::write(dir.path().join("package.json"), &pkg_crlf).unwrap();
 
@@ -8145,6 +8198,7 @@ fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
     })
     .to_string();
     let root_manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(&root_manifest).unwrap(),
         workspaces: BTreeMap::new(),
@@ -8213,6 +8267,7 @@ fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
     })
     .to_string();
     let transitive_manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
         root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(&transitive_manifest).unwrap(),
         workspaces: BTreeMap::new(),
@@ -8282,6 +8337,7 @@ fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
         })
         .to_string();
         let m = ProjectManifests {
+            raw_text: BTreeMap::new(),
             root_format: Default::default(),
             root: npm_reflink_core::lockfile::Manifest::parse(&m_str).unwrap(),
             workspaces: BTreeMap::new(),
@@ -8316,6 +8372,7 @@ fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
         })
         .to_string();
         let m = ProjectManifests {
+            raw_text: BTreeMap::new(),
             root_format: Default::default(),
             root: npm_reflink_core::lockfile::Manifest::parse(&m_str).unwrap(),
             workspaces: BTreeMap::new(),
@@ -9197,4 +9254,285 @@ fn a_link_target_outside_node_modules_loads_its_dev_dependencies() {
     fs::write(root.join("package.json"), with_reg.to_string()).unwrap();
     let decision = evaluate_extraneous_project(root, "12.2.3", &["ci"]);
     assert!(matches!(decision, Eligibility::Eligible(_)), "{decision:?}");
+}
+
+/// npm writes the root and workspace lockfile entries from each `package.json` on disk
+/// (`loadVirtual` reloads them, `Shrinkwrap.metaFromNode` normalizes their fields). `npm ci` and
+/// `npm install` record a changed workspace `license`, `funding` or `engines` in the Hidden
+/// Lockfile, and `npm install` saves them and the root's in `package-lock.json`. Forms npm
+/// normalizes to the lockfile's change neither file, and a normalization the Fast-Path doesn't
+/// model falls back only once the metadata differs.
+#[test]
+fn root_and_workspace_metadata_come_from_package_json() {
+    const LOCK: &str = r#"{
+  "name": "meta-app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "meta-app",
+      "version": "1.0.0",
+      "workspaces": [
+        "packages/*"
+      ]
+    },
+    "node_modules/workspace-a": {
+      "resolved": "packages/a",
+      "link": true
+    },
+    "packages/a": {
+      "name": "workspace-a",
+      "version": "1.0.0",
+      "license": "MIT",
+      "funding": {
+        "url": "https://f.example"
+      }
+    }
+  }
+}
+"#;
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("packages/a")).unwrap();
+    fs::write(dir.path().join("package-lock.json"), LOCK).unwrap();
+    let write = |root_extra: &str, ws: &str| {
+        fs::write(
+            dir.path().join("package.json"),
+            format!(
+                r#"{{"name":"meta-app","version":"1.0.0"{root_extra},"workspaces":["packages/*"]}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/a/package.json"),
+            format!(r#"{{"name":"workspace-a","version":"1.0.0"{ws}}}"#),
+        )
+        .unwrap();
+    };
+    let eligible = |argv: &[&str]| match evaluate_extraneous_project(dir.path(), "11.21.3", argv) {
+        Eligibility::Eligible(plan) => plan,
+        other => panic!("{argv:?}: expected eligible, got {other:?}"),
+    };
+    let hidden_entry = |plan: &npm_reflink_core::eligibility::Plan| {
+        let manifests = ProjectManifests::load_from_dir(dir.path()).unwrap();
+        let text =
+            npm_reflink_core::hidden_lockfile::format_hidden_lockfile(LOCK, plan, &manifests)
+                .unwrap();
+        let hidden: serde_json::Value = serde_json::from_str(&text).unwrap();
+        hidden["packages"]["packages/a"].clone()
+    };
+    let lock_entry = json!({
+        "name": "workspace-a",
+        "version": "1.0.0",
+        "license": "MIT",
+        "funding": { "url": "https://f.example" }
+    });
+
+    // 1. A `license` object with a `type` and a `funding` string are the lockfile's forms.
+    write(
+        "",
+        r#","license":{"type":"MIT","url":"https://l.example"},"funding":"https://f.example""#,
+    );
+    for argv in [&["ci"][..], &["install"]] {
+        let plan = eligible(argv);
+        assert_eq!(hidden_entry(&plan), lock_entry, "{argv:?}");
+        assert_eq!(plan.lockfile_save, None, "{argv:?}");
+        assert_eq!(plan.noop_lockfile_save, None, "{argv:?}");
+    }
+
+    // 2. A changed `license`, a removed `funding` and new `engines` go into both lockfiles, with
+    //    a new root `license`, as npm writes them. Every other byte stays.
+    write(
+        r#","license":"MIT""#,
+        r#","license":"ISC","engines":{"node":">=18"}"#,
+    );
+    let new_entry = json!({
+        "name": "workspace-a",
+        "version": "1.0.0",
+        "license": "ISC",
+        "engines": { "node": ">=18" }
+    });
+    let plan = eligible(&["ci"]);
+    assert_eq!(hidden_entry(&plan), new_entry);
+    assert_eq!(
+        plan.lockfile_save, None,
+        "`npm ci` never saves the lockfile"
+    );
+    let plan = eligible(&["install"]);
+    assert_eq!(hidden_entry(&plan), new_entry);
+    let saved = LOCK
+        .replace(
+            "      \"version\": \"1.0.0\",\n      \"workspaces\"",
+            "      \"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n      \"workspaces\"",
+        )
+        .replace(
+            "      \"license\": \"MIT\",\n      \"funding\": {\n        \"url\": \"https://f.example\"\n      }\n",
+            "      \"license\": \"ISC\",\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n",
+        );
+    assert_ne!(saved, LOCK);
+    for save in [&plan.noop_lockfile_save, &plan.lockfile_save] {
+        let save = save
+            .as_deref()
+            .expect("`npm install` saves the new entries");
+        assert_eq!(save.file, "package-lock.json");
+        assert_eq!(save.contents, saved);
+    }
+    // `--no-save` keeps `package-lock.json` but not the Hidden Lockfile's stale entry.
+    let plan = eligible(&["install", "--no-save"]);
+    assert_eq!(hidden_entry(&plan), new_entry);
+    assert_eq!(plan.lockfile_save, None);
+    assert_eq!(plan.noop_lockfile_save, None);
+
+    // 3. `directories.bin` without `bin` expands into a `bin` from the files on disk, which both
+    //    lockfiles get: npm 10 to 11.6.0 (`read-package-json-fast`) list the files, and npm 11.6.1
+    //    and later (`binDir`, `glob('**')`) list directories too. Neither lists dot entries.
+    let bin = dir.path().join("packages/a/bin");
+    fs::create_dir_all(bin.join("sub")).unwrap();
+    fs::create_dir_all(bin.join(".cache")).unwrap();
+    // Each key is the file name as listed. The `binDir` step rewrites `\` and `:` in the target
+    // (`secureAndUnixifyPath`), which `read-package-json-fast` keeps.
+    for file in [
+        "tool.js",
+        "sub/deep.js",
+        "a:b",
+        "sub/x:.",
+        ".hidden",
+        ".cache/x.js",
+    ] {
+        fs::write(bin.join(file), "").unwrap();
+    }
+    let dirs = r#","directories":{"bin":"./bin"},"funding":{"url":"https://f.example"}"#;
+    write("", &format!(r#","license":"MIT"{dirs}"#));
+    let mut walked = lock_entry.clone();
+    walked["bin"] = json!({
+        "a:b": "bin/a:b",
+        "x:.": "bin/sub/x:.",
+        "tool.js": "bin/tool.js",
+        "deep.js": "bin/sub/deep.js"
+    });
+    for npm in ["10.9.4", "11.6.0"] {
+        for argv in [&["ci"][..], &["install"]] {
+            let Eligibility::Eligible(plan) = evaluate_extraneous_project(dir.path(), npm, argv)
+            else {
+                panic!("{npm} {argv:?}: expected eligible");
+            };
+            assert_eq!(hidden_entry(&plan), walked, "{npm} {argv:?}");
+            assert_eq!(
+                plan.lockfile_save.is_some(),
+                argv == ["install"],
+                "{npm} {argv:?}"
+            );
+        }
+    }
+    let mut bin_entry = lock_entry.clone();
+    bin_entry["bin"] = json!({
+        "a:b": "bin/a/b",
+        "x:.": "bin/sub/x",
+        "tool.js": "bin/tool.js",
+        "sub": "bin/sub",
+        "deep.js": "bin/sub/deep.js"
+    });
+    assert_eq!(hidden_entry(&eligible(&["ci"])), bin_entry);
+    let plan = eligible(&["install"]);
+    assert_eq!(hidden_entry(&plan), bin_entry);
+    let saved = plan
+        .lockfile_save
+        .as_deref()
+        .expect("`npm install` saves the expanded `bin`")
+        .contents
+        .clone();
+    assert!(
+        saved.contains(
+            "      \"bin\": {\n        \"a:b\": \"bin/a/b\",\n        \"deep.js\": \"bin/sub/deep.js\",\n        \"sub\": \"bin/sub\",\n        \"tool.js\": \"bin/tool.js\",\n        \"x:.\": \"bin/sub/x\"\n      },\n"
+        ),
+        "{saved}"
+    );
+    write("", &format!(r#","license":"ISC"{dirs}"#));
+    bin_entry["license"] = json!("ISC");
+    assert_eq!(hidden_entry(&eligible(&["ci"])), bin_entry);
+
+    // Two paths with one file name, where the last one glob lists wins, aren't modeled: the
+    // lockfile entry stays while the metadata npm copies agrees, and a change falls back.
+    let unmodeled = |npm: &str| {
+        for argv in [&["ci"][..], &["install"]] {
+            let decision = evaluate_extraneous_project(dir.path(), npm, argv);
+            assert!(
+                matches!(
+                    decision,
+                    Eligibility::Ineligible(IneligibleReason::TopEntryRewrite { ref path, .. })
+                        if path == "packages/a"
+                ),
+                "{npm} {argv:?}: {decision:?}"
+            );
+        }
+    };
+    fs::write(bin.join("sub/tool.js"), "").unwrap();
+    unmodeled("11.21.3");
+    unmodeled("10.9.4");
+}
+
+/// npm leaves `name` out of a workspace entry when it is the scope-aware folder name
+/// (`@npmcli/name-from-folder`): `@org/foo` at `packages/@org/foo`. An unchanged scoped
+/// workspace keeps both lockfiles as they are, and one whose name differs from its folder keeps
+/// its `name`.
+#[test]
+fn scoped_workspace_folder_names_its_entry() {
+    let lock = |pkg_name: &str, name: Option<&str>| {
+        let mut entry = json!({ "version": "1.0.0", "license": "MIT" });
+        if let Some(name) = name {
+            entry["name"] = json!(name);
+        }
+        let mut lock = json!({
+            "name": "scoped-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "scoped-app", "version": "1.0.0", "workspaces": ["packages/@org/*"] },
+                "packages/@org/foo": entry
+            }
+        });
+        lock["packages"][format!("node_modules/{pkg_name}")] =
+            json!({ "resolved": "packages/@org/foo", "link": true });
+        format!("{}\n", serde_json::to_string_pretty(&lock).unwrap())
+    };
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path().join("packages/@org/foo");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"scoped-app","version":"1.0.0","workspaces":["packages/@org/*"]}"#,
+    )
+    .unwrap();
+    for (pkg_name, lock_name) in [("@org/foo", None), ("@other/foo", Some("@other/foo"))] {
+        let lock_raw = lock(pkg_name, lock_name);
+        fs::write(dir.path().join("package-lock.json"), &lock_raw).unwrap();
+        fs::write(
+            ws.join("package.json"),
+            format!(r#"{{"name":"{pkg_name}","version":"1.0.0","license":"MIT"}}"#),
+        )
+        .unwrap();
+        let expected: serde_json::Value = serde_json::from_str(&lock_raw).unwrap();
+        for argv in [&["ci"][..], &["install"]] {
+            let Eligibility::Eligible(plan) =
+                evaluate_extraneous_project(dir.path(), "11.21.3", argv)
+            else {
+                panic!("{pkg_name} {argv:?}: expected eligible");
+            };
+            let manifests = ProjectManifests::load_from_dir(dir.path()).unwrap();
+            let hidden: serde_json::Value = serde_json::from_str(
+                &npm_reflink_core::hidden_lockfile::format_hidden_lockfile(
+                    &lock_raw, &plan, &manifests,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                hidden["packages"]["packages/@org/foo"], expected["packages"]["packages/@org/foo"],
+                "{pkg_name} {argv:?}"
+            );
+            assert_eq!(plan.lockfile_save, None, "{pkg_name} {argv:?}");
+            assert_eq!(plan.noop_lockfile_save, None, "{pkg_name} {argv:?}");
+        }
+    }
 }

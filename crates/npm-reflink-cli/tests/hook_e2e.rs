@@ -14647,6 +14647,316 @@ if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) 
     );
 }
 
+/// `npm ci` links a workspace's bins from its lockfile entry, and only when its `package.json`
+/// declares a `bin`, while the Hidden Lockfile writes the entry from `package.json`. The
+/// workspaces change their `bin` after the lock: renamed as a string (`a`), removed (`b`), added
+/// (`c`), renamed in a scoped workspace (`@org/d`), replaced by `directories.bin` (`e`), and
+/// removed with its file (`i`). Only real npm shows which bins it links. Each `npm ci`, fresh and
+/// over the tree, stays on the Fast-Path and matches plain npm's `.bin` links, bin file modes,
+/// tree, both lockfiles and output. So do the `npm install` runs after them, each on the
+/// Fast-Path: the first changes the links of `b` and `i`, whose lockfile bins are missing from
+/// `.bin` (`diff.js` checks the path whether its target exists or not), and saves the lockfile
+/// from `package.json`. The second changes the links whose new lockfile bins are missing, and the
+/// third is a no-op.
+#[test]
+fn real_npm_ci_links_workspace_bins_from_the_lockfile() {
+    if npm_major_version().is_none() {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    }
+
+    let (dep_tgz, dep_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'dep';\n", 0o644),
+    ]);
+    let dep_path = "/dep/-/dep-1.0.0.tgz";
+    let reg = LocalTarballRegistry::start(BTreeMap::from([(dep_path.to_owned(), dep_tgz.clone())]));
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    write_cacache_blob(cache.path(), &dep_int, &dep_tgz);
+    fs::write(scratch.path().join("empty.npmrc"), "").unwrap();
+    fs::write(scratch.path().join("empty-global.npmrc"), "").unwrap();
+
+    // (folder, name, lockfile `bin`, `package.json` extra after the lock)
+    let workspaces = [
+        (
+            "a",
+            "workspace-a",
+            Some(r#"{"wa":"cli.js"}"#),
+            r#","bin":"./cli.js""#,
+        ),
+        ("b", "workspace-b", Some(r#"{"wb":"cli.js"}"#), ""),
+        ("c", "workspace-c", None, r#","bin":{"wc":"cli.js"}"#),
+        (
+            "@org/d",
+            "@org/d",
+            Some(r#"{"d-old":"cli.js"}"#),
+            r#","bin":{"d-new":"other.js"}"#,
+        ),
+        (
+            "e",
+            "workspace-e",
+            Some(r#"{"we":"cli.js"}"#),
+            r#","directories":{"bin":"bin"}"#,
+        ),
+        ("i", "workspace-i", Some(r#"{"wi":"cli.js"}"#), ""),
+    ];
+    let folders: Vec<String> = workspaces
+        .iter()
+        .map(|(folder, ..)| format!("packages/{folder}"))
+        .collect();
+    let root_json = serde_json::json!({
+        "name": "bin-app",
+        "version": "1.0.0",
+        "workspaces": folders,
+        "dependencies": { "dep": "1.0.0" }
+    });
+    let mut packages = serde_json::Map::new();
+    packages.insert(String::new(), root_json.clone());
+    packages.insert(
+        "node_modules/dep".to_owned(),
+        serde_json::json!({
+            "version": "1.0.0",
+            "resolved": reg.url(dep_path),
+            "integrity": dep_int.to_sri(),
+        }),
+    );
+    for (folder, name, lock_bin, _) in &workspaces {
+        let loc = format!("packages/{folder}");
+        packages.insert(
+            format!("node_modules/{name}"),
+            serde_json::json!({ "resolved": loc, "link": true }),
+        );
+        let mut entry = serde_json::json!({ "version": "1.0.0" });
+        if name != folder {
+            entry["name"] = serde_json::json!(name);
+        }
+        if let Some(bin) = lock_bin {
+            entry["bin"] = serde_json::from_str(bin).unwrap();
+        }
+        packages.insert(loc, entry);
+    }
+    let lock = npm_lockfile_text(&serde_json::json!({
+        "name": "bin-app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": packages
+    }));
+
+    let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    for dir in [v_dir.path(), h_dir.path()] {
+        fs::write(dir.join("package.json"), root_json.to_string()).unwrap();
+        fs::write(dir.join("package-lock.json"), &lock).unwrap();
+        fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+        for (folder, name, _, extra) in &workspaces {
+            let ws = dir.join("packages").join(folder);
+            fs::create_dir_all(ws.join("bin")).unwrap();
+            for file in ["cli.js", "other.js", "bin/tool.js"] {
+                if (*folder, file) != ("i", "cli.js") {
+                    fs::write(ws.join(file), "#!/usr/bin/env node\n").unwrap();
+                }
+            }
+            fs::write(
+                ws.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0"{extra}}}"#),
+            )
+            .unwrap();
+        }
+    }
+
+    let read = |dir: &Path, rel: &str| fs::read_to_string(dir.join(rel)).unwrap();
+    // stdout without the time npm took (`changed 1 package in 22ms`).
+    let summary = |out: &[u8]| {
+        String::from_utf8_lossy(out)
+            .lines()
+            .map(|line| line.split(" in ").next().unwrap_or(line).to_owned())
+            .collect::<Vec<_>>()
+    };
+    // Runs `args` with plain npm in `v_dir` and with the hook in `h_dir`, checks both end the same
+    // way, and returns the hooked run's stderr.
+    let compare = |args: &[&str]| {
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--no-audit", "--no-fund"]);
+        let v_out = isolated_npm_cmd(v_dir.path(), scratch.path(), cache.path())
+            .args(&full)
+            .output()
+            .unwrap();
+        let h_out = hooked_npm_cmd(
+            h_dir.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(&full)
+        .output()
+        .unwrap();
+        let h_err = String::from_utf8_lossy(&h_out.stderr).into_owned();
+        assert!(
+            v_out.status.success(),
+            "plain npm {args:?} failed: {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        assert!(
+            h_out.status.success(),
+            "hooked npm {args:?} failed: {h_err}"
+        );
+        assert_eq!(
+            summary(&h_out.stdout),
+            summary(&v_out.stdout),
+            "stdout differs after {args:?}"
+        );
+        for tree in ["node_modules", "packages"] {
+            assert_trees_match_npm(
+                &snapshot_tree(&v_dir.path().join(tree)),
+                &snapshot_tree(&h_dir.path().join(tree)),
+                true,
+            );
+        }
+        for rel in ["package-lock.json", "node_modules/.package-lock.json"] {
+            assert_eq!(
+                read(h_dir.path(), rel),
+                read(v_dir.path(), rel),
+                "{rel} differs after {args:?}"
+            );
+        }
+        h_err
+    };
+    let bins = |dir: &Path| -> BTreeMap<String, String> {
+        fs::read_dir(dir.join("node_modules/.bin"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let target = fs::read_link(entry.path()).unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    target.to_string_lossy().replace('\\', "/"),
+                )
+            })
+            .collect()
+    };
+
+    // 1. A fresh `npm ci`, then one over that tree.
+    for step in ["fresh", "existing tree"] {
+        let h_err = compare(&["ci"]);
+        assert!(h_err.contains("fast-path status=done"), "{step}: {h_err}");
+    }
+    let expected: BTreeMap<String, String> = [
+        ("wa", "../workspace-a/cli.js"),
+        ("d-old", "../@org/d/cli.js"),
+        ("we", "../workspace-e/cli.js"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    assert_eq!(bins(v_dir.path()), expected);
+    let hidden: serde_json::Value =
+        serde_json::from_str(&read(v_dir.path(), "node_modules/.package-lock.json")).unwrap();
+    assert_eq!(
+        hidden["packages"]["packages/a"]["bin"],
+        serde_json::json!({ "workspace-a": "cli.js" })
+    );
+
+    // 2. `npm install` changes the links of `b` and `i`, whose lockfile bins aren't in `.bin`,
+    //    and saves the entries from `package.json`. The Fast-Path updates the tree in place.
+    let h_err = compare(&["install"]);
+    assert!(h_err.contains("fast-path status=done"), "install: {h_err}");
+    assert_eq!(bins(v_dir.path()), expected);
+    assert_ne!(read(v_dir.path(), "package-lock.json"), lock);
+
+    // 3. The saved lockfile names the bins of each `package.json`, such as `wc`, and npm changes
+    //    the links whose bins are missing from `.bin`, then links them.
+    let h_err = compare(&["install"]);
+    assert!(
+        h_err.contains("fast-path status=done"),
+        "second install: {h_err}"
+    );
+    assert!(bins(v_dir.path()).contains_key("wc"));
+
+    // 4. Every lockfile bin is in `.bin` now: a no-op.
+    let h_err = compare(&["install"]);
+    assert!(
+        h_err.contains("fast-path status=noop"),
+        "third install: {h_err}"
+    );
+
+    // Steps 5 and 6 write their own symlink text, which Windows junctions don't keep.
+    #[cfg(unix)]
+    {
+        // Replaces the workspace link `loc` with a symlink whose text is `text(dir)`, optionally
+        // removes `.bin/<bin>`, and makes the Hidden Lockfile newer than the change, so npm
+        // trusts it.
+        let relink = |loc: &str, text: &dyn Fn(&Path) -> std::path::PathBuf, bin: Option<&str>| {
+            for dir in [v_dir.path(), h_dir.path()] {
+                let link = dir.join(loc);
+                fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(text(dir), &link).unwrap();
+                if let Some(bin) = bin {
+                    fs::remove_file(dir.join("node_modules/.bin").join(bin)).unwrap();
+                }
+                let hidden = fs::File::options()
+                    .write(true)
+                    .open(dir.join("node_modules/.package-lock.json"))
+                    .unwrap();
+                hidden
+                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+                    .unwrap();
+            }
+        };
+        let raw = |dir: &Path, loc: &str| fs::read_link(dir.join(loc)).unwrap();
+
+        // 5. A link to the same folder through other text, with its bins in place: npm keeps it.
+        relink(
+            "node_modules/workspace-c",
+            &|_| std::path::PathBuf::from("../packages/./c"),
+            None,
+        );
+        let h_err = compare(&["install"]);
+        assert!(
+            h_err.contains("fast-path status=noop"),
+            "install over a noncanonical link: {h_err}"
+        );
+        assert_eq!(
+            raw(v_dir.path(), "node_modules/workspace-c"),
+            Path::new("../packages/./c")
+        );
+
+        // 6. The same with a missing bin: npm changes the links and writes its relative path
+        //    over an absolute one and over other text. The Fast-Path writes the same.
+        relink(
+            "node_modules/workspace-c",
+            &|dir| fs::canonicalize(dir.join("packages/c")).unwrap(),
+            Some("wc"),
+        );
+        relink(
+            "node_modules/@org/d",
+            &|_| std::path::PathBuf::from("../../packages/@org/./d/"),
+            Some("d-new"),
+        );
+        let h_err = compare(&["install"]);
+        assert!(
+            h_err.contains("fast-path status=done"),
+            "install over rewritten links: {h_err}"
+        );
+        for (loc, text) in [
+            ("node_modules/workspace-c", "../packages/c"),
+            ("node_modules/@org/d", "../../packages/@org/d"),
+        ] {
+            assert_eq!(raw(v_dir.path(), loc), Path::new(text), "{loc}");
+            assert_eq!(raw(h_dir.path(), loc), Path::new(text), "{loc}");
+        }
+    }
+}
+
 /// npm writes the root and workspace lockfile entries from each `package.json` on disk, so a
 /// `license`, `funding` or `engines` change with an unchanged dependency graph reaches the Hidden
 /// Lockfile on `npm ci` and `npm install`, and `package-lock.json` on `npm install` only. Forms npm

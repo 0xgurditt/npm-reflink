@@ -44,6 +44,14 @@ pub struct Reconcile {
     /// (`reify.js` `[_addNodeToTrashList]`: the node's path and every one of its `binPaths`),
     /// wherever each link points. The rebuilt packages then link theirs again.
     pub retired_bins: BTreeSet<String>,
+    /// The changed workspace links whose symlink already points at their unchanged target, which
+    /// npm `CHANGE`s only because a `.bin` path is missing. npm moves each aside and makes the
+    /// same symlink again; the update keeps it and rebuilds its bins. In `changed` too.
+    pub relinked: BTreeSet<String>,
+    /// The [`Self::relinked`] links whose symlink text isn't the relative path npm writes, such
+    /// as an absolute path to the same folder. npm makes the symlink again with its own text
+    /// (`reify.js` `[_symlink]`), so the update stages that symlink and swaps it in.
+    pub rewritten: BTreeSet<String>,
 }
 
 impl Reconcile {
@@ -56,10 +64,20 @@ impl Reconcile {
             .collect()
     }
 
-    /// The materialized locations that are not inside another materialized package: each is
-    /// swapped into place on its own, carrying the ones nested in it.
+    /// Locations the update stages and swaps into place: every materialized one but the
+    /// [`Self::relinked`] links, which stay as they are.
+    pub fn staged(&self) -> BTreeSet<&str> {
+        let mut all = self.materialized();
+        for loc in &self.relinked {
+            all.remove(loc.as_str());
+        }
+        all
+    }
+
+    /// The staged locations that are not inside another staged package: each is swapped into
+    /// place on its own, carrying the ones nested in it.
     pub fn top_materialized(&self) -> Vec<&str> {
-        let all = self.materialized();
+        let all = self.staged();
         all.iter()
             .copied()
             .filter(|loc| !has_ancestor_in(loc, &all))
@@ -189,19 +207,30 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
             delta.added.insert((*loc).to_owned());
             continue;
         };
-        if is_unchanged(entry, node) && bins_in_place(cwd, node) {
+        if is_unchanged(entry, node) && bins_in_place(cwd, plan, node) {
             kept.insert(loc);
         } else {
             delta.changed.insert((*loc).to_owned());
         }
     }
-    // A workspace link that appears or changes is left to npm.
-    if let Some(loc) = delta.materialized().into_iter().find(|loc| {
-        desired
-            .get(loc)
-            .is_some_and(|node| matches!(node.kind, PlannedNodeKind::Link { .. }))
-    }) {
-        return Err(format!("link `{loc}` is new or changes"));
+    // A workspace link that appears or changes its target is left to npm. One `CHANGE`d only for
+    // a missing `.bin` path keeps its symlink (see `Reconcile::relinked`).
+    for node in desired.values() {
+        let PlannedNodeKind::Link { link_target } = &node.kind else {
+            continue;
+        };
+        let loc = node.path.as_str();
+        if delta.added.contains(loc) {
+            return Err(format!("link `{loc}` is new"));
+        }
+        if delta.changed.contains(loc) {
+            let relink = relink_in_place(cwd, old, node, link_target)?;
+            delta.retired_bins.extend(relink.retired_bins);
+            if relink.rewrite {
+                delta.rewritten.insert(loc.to_owned());
+            }
+            delta.relinked.insert(loc.to_owned());
+        }
     }
 
     // npm moves a changed package aside whole and then moves the unchanged packages nested in it
@@ -219,7 +248,8 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     }
 
     for loc in &replaced {
-        if has_ancestor_in(loc, &replaced) {
+        // `relink_in_place` retired the bins of each relinked link.
+        if has_ancestor_in(loc, &replaced) || delta.relinked.contains(*loc) {
             continue;
         }
         let (Some(entry), Some((nm_dir, name))) = (old.get(*loc), split_nm_dir_and_entry(loc))
@@ -241,6 +271,79 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         return Err("node_modules doesn't match its Hidden Lockfile".to_owned());
     }
     Ok(delta)
+}
+
+/// What [`relink_in_place`] keeps of a workspace link npm `CHANGE`s.
+#[derive(Debug, PartialEq, Eq)]
+struct Relink {
+    /// The `.bin` paths npm retires with the link.
+    retired_bins: Vec<String>,
+    /// Whether the symlink resolves to the target through text other than npm's relative path,
+    /// which npm writes again (see [`Reconcile::rewritten`]).
+    rewrite: bool,
+}
+
+/// Checks that the update can keep the workspace link `node`, which npm `CHANGE`s, in place
+/// (see [`Reconcile::relinked`]), and returns the `.bin` paths npm retires with it: its target is
+/// the one the Hidden Lockfile records, and its symlink on disk resolves to that target. A
+/// symlink whose text differs from npm's relative path is marked for a rewrite.
+///
+/// npm retires the `binPaths` of the actual Link. `loadVirtual` gives it the Hidden Lockfile's
+/// target entry, and a tree read from disk the `package.json`, whose bins are
+/// [`PlannedNode::bins`]. The two can differ (npm keeps the lockfile entry's `bin` for a workspace
+/// whose `package.json` dropped it), so each bin only one of them names must be missing from
+/// `.bin`, where retiring it changes nothing either way.
+fn relink_in_place(
+    cwd: &Path,
+    old: &BTreeMap<std::borrow::Cow<'_, str>, LockfilePackage<'_>>,
+    node: &PlannedNode,
+    link_target: &str,
+) -> Result<Relink, String> {
+    let loc = node.path.as_str();
+    let changes = || format!("link `{loc}` changes");
+    if !old.get(loc).is_some_and(|entry| is_unchanged(entry, node)) {
+        return Err(changes());
+    }
+    let (Some(target_entry), Some((nm_dir, name))) =
+        (old.get(link_target), split_nm_dir_and_entry(loc))
+    else {
+        return Err(changes());
+    };
+    let hidden_bins = target_entry.normalized_bins(Some(name));
+    let names: BTreeSet<&String> = hidden_bins.keys().chain(node.bins.keys()).collect();
+    let mut retired = Vec::new();
+    for bin in names {
+        let path = format!("{nm_dir}/.bin/{bin}");
+        let in_both = hidden_bins.contains_key(bin) && node.bins.contains_key(bin);
+        if !in_both && fs::symlink_metadata(cwd.join(&path)).is_ok() {
+            return Err(format!(
+                "link `{loc}` may or may not retire `{path}`, which exists"
+            ));
+        }
+        retired.push(path);
+    }
+    let is_symlink = fs::symlink_metadata(cwd.join(loc)).is_ok_and(|m| m.file_type().is_symlink());
+    let resolves = match (
+        fs::canonicalize(cwd.join(loc)),
+        fs::canonicalize(cwd.join(link_target)),
+    ) {
+        (Ok(live), Ok(target)) => live == target,
+        _ => false,
+    };
+    if !is_symlink || !resolves {
+        return Err(format!("link `{loc}` doesn't point at `{link_target}`"));
+    }
+    // `[_symlink]` writes `relative(dirname(link.path), target.realpath)`, which is this text
+    // since every folder above `loc` is a real one (`RealDirs`).
+    let parent = loc.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let expected = crate::bin_links::relative_posix_path(parent, link_target);
+    // Compared as bytes: `Path` equality ignores a `.` component and a trailing `/`.
+    let rewrite = !fs::read_link(cwd.join(loc))
+        .is_ok_and(|text| text.as_os_str() == std::ffi::OsStr::new(&expected));
+    Ok(Relink {
+        retired_bins: retired,
+        rewrite,
+    })
 }
 
 /// What an in-place update of an existing `install-strategy=linked` tree changes, as npm's reify
@@ -749,18 +852,16 @@ fn same_bits(
 
 /// Whether every `.bin` path of `node` exists, as `diff.js` `getAction` checks
 /// (`ideal.binPaths.every(existsSync)`), over the node's own bins rather than the ones it wins.
-/// A bin whose target file is missing passes, since `bin-links` never links it.
-fn bins_in_place(cwd: &Path, node: &PlannedNode) -> bool {
+/// A package's bin whose target file is missing passes, since `bin-links` never links it. A
+/// workspace link's doesn't: npm changes the link whether its target exists or not.
+fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool {
     let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
         return true;
     };
-    let root = match &node.kind {
-        PlannedNodeKind::Link { link_target } => link_target.as_str(),
-        _ => node.path.as_str(),
-    };
-    node.bins.iter().all(|(name, target)| {
+    let is_link = matches!(node.kind, PlannedNodeKind::Link { .. });
+    plan.bin_path_bins(node).iter().all(|(name, target)| {
         fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok()
-            || fs::symlink_metadata(cwd.join(root).join(target)).is_err()
+            || (!is_link && fs::symlink_metadata(cwd.join(&node.path).join(target)).is_err())
     })
 }
 
@@ -985,6 +1086,8 @@ mod tests {
             .map(str::to_owned)
             .into(),
             retired_bins: BTreeSet::new(),
+            relinked: BTreeSet::new(),
+            rewritten: BTreeSet::new(),
         };
         assert_eq!(
             delta.top_materialized(),
@@ -1145,6 +1248,7 @@ mod tests {
                 orphaned_extraneous: Vec::new(),
                 materialize_bin_edits: BTreeMap::new(),
                 link_target_bins: BTreeSet::new(),
+                workspace_link_bins: BTreeMap::new(),
                 recomputed_flags: BTreeMap::new(),
                 top_entries: BTreeMap::new(),
                 workspace_entry_text: Default::default(),
@@ -1427,6 +1531,90 @@ mod tests {
                     assert!(delta.added.is_empty() && delta.removed.is_empty());
                 }
             }
+        }
+
+        /// A workspace link npm changes only for a missing `.bin` path stays in place while its
+        /// symlink points at the target the Hidden Lockfile records, and retires the `.bin` paths
+        /// of both readings of the actual Link. A bin only one reading names must be missing, or
+        /// npm may retire a link another package owns, and the update goes to npm.
+        #[test]
+        fn a_link_changed_for_a_missing_bin_relinks_in_place() {
+            const WS: &str = "node_modules/ws";
+            let hidden = |target_bin: &str| {
+                format!(
+                    r#"{{"lockfileVersion":3,"packages":{{
+                        "node_modules/ws":{{"resolved":"packages/ws","link":true}},
+                        "packages/ws":{{"version":"1.0.0"{target_bin}}}}}}}"#
+                )
+            };
+            let check = |dir: &Path, lock: &str, node: &PlannedNode| {
+                let lock = Lockfile::parse(lock).unwrap();
+                let old = lock.packages.as_ref().unwrap();
+                relink_in_place(dir, old, node, "packages/ws")
+            };
+            let kept = |bins: &[&str], rewrite: bool| {
+                Ok(Relink {
+                    retired_bins: bins.iter().map(|bin| (*bin).to_owned()).collect(),
+                    rewrite,
+                })
+            };
+
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            write_package(dir, "packages/ws");
+            write_link(dir, WS, "packages/ws");
+            let dropped = hidden(r#","bin":{"old":"cli.js"}"#);
+            // `package.json` dropped `old`; nothing is at `.bin/old`.
+            assert_eq!(
+                check(dir, &dropped, &link(WS, "packages/ws", &[])),
+                kept(&["node_modules/.bin/old"], false)
+            );
+            // Both name `tool`, so npm retires it whichever it reads.
+            write_link(dir, "node_modules/.bin/tool", "packages/ws/cli.js");
+            assert_eq!(
+                check(
+                    dir,
+                    &hidden(r#","bin":{"tool":"cli.js"}"#),
+                    &link(WS, "packages/ws", &["tool"])
+                ),
+                kept(&["node_modules/.bin/tool"], false)
+            );
+            // Another package's `.bin/old`, which only the Hidden Lockfile names.
+            write_link(dir, "node_modules/.bin/old", "node_modules/other/cli.js");
+            write_package(dir, "node_modules/other");
+            assert!(check(dir, &dropped, &link(WS, "packages/ws", &[])).is_err());
+            fs::remove_file(dir.join("node_modules/.bin/old")).unwrap();
+
+            // A target other than the Hidden Lockfile's is a real change.
+            assert!(check(dir, &dropped, &link(WS, "packages/other", &[])).is_err());
+
+            // Other text for the same folder stays in place, and npm's relative path replaces it.
+            let real = fs::canonicalize(dir).unwrap();
+            for text in [
+                real.join("packages/ws").into_os_string(),
+                "../packages/./ws".into(),
+                "../packages/ws/".into(),
+                "./../packages/ws".into(),
+                "../node_modules/../packages/ws".into(),
+            ] {
+                fs::remove_file(dir.join(WS)).unwrap();
+                symlink(&text, dir.join(WS)).unwrap();
+                assert_eq!(
+                    check(dir, &dropped, &link(WS, "packages/ws", &[])),
+                    kept(&["node_modules/.bin/old"], true),
+                    "{text:?}"
+                );
+            }
+            fs::remove_file(dir.join(WS)).unwrap();
+            write_link(dir, WS, "packages/ws");
+
+            // A symlink that points elsewhere, or a folder, is one npm replaces.
+            fs::remove_file(dir.join(WS)).unwrap();
+            write_link(dir, WS, "node_modules/other");
+            assert!(check(dir, &dropped, &link(WS, "packages/ws", &[])).is_err());
+            fs::remove_file(dir.join(WS)).unwrap();
+            write_package(dir, WS);
+            assert!(check(dir, &dropped, &link(WS, "packages/ws", &[])).is_err());
         }
     }
 

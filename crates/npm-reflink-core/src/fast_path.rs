@@ -1905,7 +1905,7 @@ fn run_fast_path_inner(
             match plan_in_place(opts, &plan, &manifests, materializer) {
                 Ok((delta, lock)) => {
                     let full = plan.clone();
-                    let keep = delta.materialized();
+                    let keep = delta.staged();
                     plan.nodes.retain(|node| keep.contains(node.path.as_str()));
                     in_place = Some(InPlace {
                         full,
@@ -2752,10 +2752,10 @@ enum InPlaceDelta {
 }
 
 impl InPlaceDelta {
-    /// Locations the update materializes.
-    fn materialized(&self) -> BTreeSet<&str> {
+    /// Locations the update stages: the materialized ones but the links it keeps.
+    fn staged(&self) -> BTreeSet<&str> {
         match self {
-            Self::Hoisted(delta) => delta.materialized(),
+            Self::Hoisted(delta) => delta.staged(),
             Self::Linked(delta) => delta.materialized(),
         }
     }
@@ -3117,6 +3117,35 @@ fn publish_in_place(
             .stage_swap(&beside, &live, false, None)
             .map_err(io_err("stage_swap", &live))?;
         staging_guard.take(loc);
+        publish_tx.push(handle);
+        touched_dirs.insert(parent.to_path_buf());
+    }
+    // A kept workspace link whose symlink text isn't npm's gets npm's relative path, swapped in
+    // like a package so a rollback restores the old symlink.
+    for loc in &delta.rewritten {
+        let link_target = full.nodes.iter().find_map(|node| match &node.kind {
+            PlannedNodeKind::Link { link_target } if node.path == *loc => Some(link_target),
+            _ => None,
+        });
+        let live = cwd.join(loc);
+        let (Some(link_target), Some(parent)) = (link_target, live.parent()) else {
+            return Err(FastPathError::Io {
+                operation: "stage_swap",
+                path: live,
+                source: io::Error::new(io::ErrorKind::InvalidInput, "link is not in the plan"),
+            });
+        };
+        let parent_posix = loc.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let beside = in_place_temp(parent, IN_PLACE_TMP_MARKER);
+        create_dir_symlink(
+            Path::new(&relative_posix_path(parent_posix, link_target)),
+            &beside,
+        )?;
+        staging_guard.track(format!("link:{loc}"), beside.clone());
+        let handle = materializer
+            .stage_swap(&beside, &live, false, None)
+            .map_err(io_err("stage_swap", &live))?;
+        staging_guard.take(&format!("link:{loc}"));
         publish_tx.push(handle);
         touched_dirs.insert(parent.to_path_buf());
     }
@@ -7616,6 +7645,7 @@ mod tests {
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
+            workspace_link_bins: BTreeMap::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),
@@ -8179,6 +8209,7 @@ mod tests {
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
+            workspace_link_bins: BTreeMap::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),
@@ -8391,6 +8422,7 @@ mod tests {
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
+            workspace_link_bins: BTreeMap::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),
@@ -8483,6 +8515,7 @@ mod tests {
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
+            workspace_link_bins: BTreeMap::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),
@@ -8639,6 +8672,7 @@ mod tests {
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
+            workspace_link_bins: BTreeMap::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),
@@ -9242,6 +9276,7 @@ mod tests {
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
+            workspace_link_bins: BTreeMap::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),
@@ -9527,6 +9562,7 @@ mod tests {
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
+            workspace_link_bins: BTreeMap::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),
@@ -9685,6 +9721,7 @@ mod tests {
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
+            workspace_link_bins: BTreeMap::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),

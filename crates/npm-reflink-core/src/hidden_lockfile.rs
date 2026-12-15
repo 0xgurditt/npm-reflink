@@ -250,11 +250,13 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     for (ws_target, ws_bins) in &workspace_targets {
         let mut entry = top_entry_or_source(plan, source_packages, ws_target)?;
 
-        if manifests
-            .workspaces
-            .get(ws_target)
-            .is_some_and(|m| m.bin.is_some())
-            || plan.link_target_bins.contains(ws_target)
+        // A rewritten entry already has the `bin` npm writes, `directories.bin` expanded.
+        if !plan.top_entries.contains_key(ws_target)
+            && (manifests
+                .workspaces
+                .get(ws_target)
+                .is_some_and(|m| m.bin.is_some())
+                || plan.link_target_bins.contains(ws_target))
         {
             if ws_bins.is_empty() {
                 entry.remove("bin");
@@ -781,13 +783,40 @@ fn is_hoisted_tree_up_to_date(
         if fs::metadata(cwd.join(&bin.link_rel_path)).is_ok() {
             continue;
         }
-        let target_abs = match &bin.workspace_target {
-            Some(ws) => cwd.join(ws).join(&bin.target_rel_in_pkg),
-            None => cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg),
-        };
-        // Missing target file is skipped by `bin-links` (`link-gently.js#L50-L52`).
-        if fs::symlink_metadata(&target_abs).is_ok() {
+        // `diff.js` checks only the `.bin` path (`existsSync`), so a workspace link whose bin is
+        // missing or dangles changes, whether its target exists or not.
+        if bin.workspace_target.is_some() {
             return false;
+        }
+        // Missing target file is skipped by `bin-links` (`link-gently.js#L50-L52`).
+        if fs::symlink_metadata(cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg)).is_ok() {
+            return false;
+        }
+    }
+
+    // `diff.js` checks a workspace link's `binPaths` from its lockfile entry, linked or not.
+    if !plan.workspace_link_bins.is_empty() {
+        for node in &plan.nodes {
+            if !matches!(node.kind, PlannedNodeKind::Link { .. }) {
+                continue;
+            }
+            let Some(ws) = plan.workspace_link_bins.get(&node.path) else {
+                continue;
+            };
+            let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
+                continue;
+            };
+            // The linked ones went through `planned_bins` above.
+            if ws.linked {
+                continue;
+            }
+            if ws
+                .bins
+                .keys()
+                .any(|name| fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_err())
+            {
+                return false;
+            }
         }
     }
 
@@ -1432,8 +1461,24 @@ fn verify_single_entry(
             if !ft.is_symlink() {
                 return false;
             }
-            fs::read_link(entry.path())
+            let path = entry.path();
+            if fs::read_link(&path)
                 .is_ok_and(|actual| actual.to_string_lossy().replace('\\', "/") == *expected_target)
+            {
+                return true;
+            }
+            // npm compares realpaths, so other text for the same folder, such as an absolute
+            // path, is up to date too. Only a link npm didn't write pays for the two lookups.
+            let Some(parent) = path.parent() else {
+                return false;
+            };
+            match (
+                fs::canonicalize(&path),
+                fs::canonicalize(parent.join(expected_target)),
+            ) {
+                (Ok(live), Ok(target)) => live == target,
+                _ => false,
+            }
         }
     }
 }

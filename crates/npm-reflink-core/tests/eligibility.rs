@@ -804,7 +804,7 @@ fn linked_store_entry_source_follows_arborist_traversal() {
     // peer edge and moves after `x` (`edge.js#L99`), so the LIFO walk reaches `y` first.
     assert_eq!(
         source_of_leaf(
-            json!({"name": "ra", "version": "1.0.0", "dependencies": {"host": "1.0.0"}}),
+            json!({"name": "ra", "version": "1.0.0", "dependencies": {"host": "1.0.0", "leaf": "2.0.0"}}),
             serde_json::Map::from_iter([(
                 "node_modules/host".to_owned(),
                 entry(
@@ -1811,7 +1811,8 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
     }
 
     // 4. A lockfile entry with no incoming dependency edges fails `node.isRegistryDependency` in
-    //    npm (`edgesIn.size === 0`), so restrictive `allow-remote` must fall back.
+    //    npm (`edgesIn.size === 0`), so restrictive `allow-remote` must fall back. Without a known
+    //    npm, the unflagged orphan already falls back as an entry npm may prune.
     let orphan_manifest = serde_json::json!({ "name": "app", "version": "1.0.0" }).to_string();
     let orphan_manifests = ProjectManifests {
         root_format: Default::default(),
@@ -1841,11 +1842,25 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         &empty_env(),
         platform.clone(),
     );
-    assert!(matches!(
-        Eligibility::evaluate("ci", &[], &cfg_allow_remote_none, &orphan_lock, &orphan_manifests),
-        Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, .. })
-            if key == "allow-remote"
-    ));
+    let orphan = Eligibility::evaluate(
+        "ci",
+        &[],
+        &cfg_allow_remote_none,
+        &orphan_lock,
+        &orphan_manifests,
+    );
+    assert!(
+        matches!(
+            &orphan,
+            Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { key, .. })
+                if key == "allow-remote"
+        ) || matches!(
+            &orphan,
+            Eligibility::Ineligible(IneligibleReason::ExtraneousPackage { path, .. })
+                if path == "node_modules/orphan"
+        ),
+        "{orphan:?}"
+    );
 
     // `allow-scripts` via CLI or env throws `EALLOWSCRIPTS` on project installs and must fall back,
     // while `.npmrc` `allow-scripts` is parsed for `ScriptPolicy::resolve`.
@@ -5093,7 +5108,10 @@ fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
             Eligibility::Ineligible(reason) => panic!("npm {major}: {reason}"),
         }
     };
-    let spec = |allow_remote_all| PrefetchSpec { allow_remote_all };
+    let spec = |allow_remote_all| PrefetchSpec {
+        allow_remote_all,
+        is_root: false,
+    };
     let public_raw = lock_json(
         "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
         "https://registry.npmjs.org/bar/-/bar-1.0.0.tgz",
@@ -6678,6 +6696,17 @@ fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
         "optionalDependencies",
         serde_json::json!({ "x": "1.0.0" }),
     );
+    // A missing optional edge is one npm resolves again, so `x` is locked.
+    let mut x = registry_entry("x", "1.0.0");
+    x["optional"] = serde_json::json!(true);
+    for (key, value) in x.as_object().unwrap() {
+        set_lock_entry_field(
+            &normalized.path().join("package-lock.json"),
+            "node_modules/x",
+            key,
+            value.clone(),
+        );
+    }
     // npm writes the normalized entry the lockfile already has.
     let Eligibility::Eligible(plan) =
         evaluate_extraneous_project(normalized.path(), "12.2.3", &["install"])
@@ -7489,4 +7518,1598 @@ fn in_place_blockers_keep_an_existing_tree_with_npm() {
             "{path}: a Hidden Lockfile without it"
         );
     }
+}
+
+#[test]
+fn non_workspace_file_links_and_targets_outside_node_modules() {
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let eval_args = |dir: &std::path::Path, extra: &[&str]| {
+        let mut args = vec!["ci".to_owned(), "--ignore-scripts".to_owned()];
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
+        evaluate_dir_with_integrity_dirs(
+            dir,
+            None,
+            &args,
+            platform.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+            &IntegrityDirs::default(),
+        )
+    };
+    let eval = |dir: &std::path::Path| eval_args(dir, &[]);
+
+    // Valid non-workspace `file:../../vendor/code` link from a workspace, plus disjoint nested
+    // same-name overrides and an unreferenced stray entry test.
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("packages/api")).unwrap();
+    fs::create_dir_all(tmp.path().join("vendor/code/bin")).unwrap();
+    fs::write(
+        tmp.path().join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "root",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("packages/api/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/api",
+            "version": "1.0.0",
+            "devDependencies": { "@demo/code": "file:../../vendor/code" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("vendor/code/bin/cli.js"),
+        "#!/usr/bin/env node\n",
+    )
+    .unwrap();
+
+    let lock = json!({
+        "name": "root",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "root", "workspaces": ["packages/*"] },
+            "node_modules/@demo/api": { "resolved": "packages/api", "link": true },
+            "node_modules/@demo/code": { "resolved": "vendor/code", "link": true },
+            "packages/api": {
+                "name": "@demo/api",
+                "version": "1.0.0",
+                "devDependencies": { "@demo/code": "file:../../vendor/code" }
+            },
+            "vendor/code": {
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "dev": true,
+                "bin": { "demo-code": "bin/cli.js" }
+            }
+        }
+    });
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    let res = eval(tmp.path());
+    match &res.decision {
+        Eligibility::Eligible(plan) => {
+            let link_node = plan
+                .nodes
+                .iter()
+                .find(|n| n.path == "node_modules/@demo/code")
+                .expect("planned non-workspace link");
+            assert!(matches!(
+                &link_node.kind,
+                PlannedNodeKind::Link { link_target } if link_target == "vendor/code"
+            ));
+            assert!(link_node.dev);
+            assert_eq!(
+                link_node.bins.get("demo-code").map(String::as_str),
+                Some("bin/cli.js")
+            );
+            assert!(
+                !plan.nodes.iter().any(|n| n.path == "vendor/code"),
+                "target directory stays in place and is not planned as a node"
+            );
+        }
+        other => panic!("expected Eligible, got {other:?}"),
+    }
+
+    // `@demo/api` reaches the target only through a dev edge, so npm flags it `dev` and
+    // `--omit=dev` omits both link and target.
+    match &eval_args(tmp.path(), &["--omit=dev"]).decision {
+        Eligibility::Eligible(plan) => {
+            assert!(
+                !plan
+                    .nodes
+                    .iter()
+                    .any(|n| n.path == "node_modules/@demo/code")
+            );
+            assert!(plan.omitted.contains("node_modules/@demo/code"));
+            assert!(plan.omitted.contains("vendor/code"));
+        }
+        other => panic!("expected Eligible under --omit=dev, got {other:?}"),
+    }
+
+    // Arborist reloads omitted link targets too, so `npm ci --omit=dev` reports a dependency the
+    // lockfile lacks. The omitted link must not skip the manifest check.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "dependencies": { "extra": "1.0.0" },
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval_args(tmp.path(), &["--omit=dev"]).decision,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // A shared link target must satisfy registry range edges without `includePrerelease`, like
+    // `dep-valid.js`: `^0.1.0` accepts `0.1.0` but rejects `0.1.1-beta.1`.
+    for (version, expect_ok) in [("0.1.0", true), ("0.1.1-beta.1", false)] {
+        fs::write(
+            tmp.path().join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "@demo/code",
+                "version": version,
+                "bin": { "demo-code": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "root",
+                "private": true,
+                "workspaces": ["packages/*"],
+                "dependencies": { "@demo/code": "^0.1.0" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut shared = lock.clone();
+        shared["packages"][""]["dependencies"] = json!({ "@demo/code": "^0.1.0" });
+        shared["packages"]["vendor/code"]["version"] = json!(version);
+        shared["packages"]["vendor/code"]["dev"] = json!(false);
+        fs::write(
+            tmp.path().join("package-lock.json"),
+            serde_json::to_string_pretty(&shared).unwrap(),
+        )
+        .unwrap();
+        let decision = eval(tmp.path()).decision;
+        if expect_ok {
+            assert!(
+                matches!(decision, Eligibility::Eligible(_)),
+                "{version}: expected Eligible, got {decision:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    decision,
+                    Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+                        | Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { .. })
+                ),
+                "{version}: expected a fallback, got {decision:?}"
+            );
+        }
+    }
+    fs::write(
+        tmp.path().join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "root",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    // npm writes `Shrinkwrap.metaFromNode` of the reloaded target into both lockfiles, so a
+    // metadata-only edit leaves the locked entry stale and must fall back, on the omitted path
+    // too. Equal metadata in npm's normalized form stays eligible: a string `funding` matches
+    // `{ url }`, an object `license` its `type`, and empty `engines` its absence.
+    let write_target = |extra: serde_json::Value| {
+        let mut manifest = json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "bin": { "demo-code": "bin/cli.js" }
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            manifest[k] = v.clone();
+        }
+        fs::write(
+            tmp.path().join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+    for (extra, field) in [
+        (json!({ "license": "MIT" }), "license"),
+        (json!({ "funding": "https://example.com/fund" }), "funding"),
+        (json!({ "engines": { "node": ">=18" } }), "engines"),
+        (json!({ "deprecated": "use something else" }), "deprecated"),
+        (
+            json!({ "devDependencies": { "tool": "^1.0.0" } }),
+            "devDependencies",
+        ),
+        (
+            json!({ "scripts": { "postinstall": "node setup.js" } }),
+            "hasInstallScript",
+        ),
+    ] {
+        write_target(extra);
+        for args in [&[][..], &["--omit=dev"][..]] {
+            let decision = eval_args(tmp.path(), args).decision;
+            assert!(
+                matches!(
+                    &decision,
+                    Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { path, detail })
+                        if path == "vendor/code" && detail.contains(field)
+                ),
+                "{field} {args:?}: expected ManifestOutOfSync, got {decision:?}"
+            );
+        }
+    }
+    write_target(json!({
+        "license": { "type": "MIT", "url": "https://example.com/license" },
+        "funding": "https://example.com/fund",
+        "engines": {}
+    }));
+    let mut with_meta = lock.clone();
+    with_meta["packages"]["vendor/code"]["license"] = json!("MIT");
+    with_meta["packages"]["vendor/code"]["funding"] = json!({ "url": "https://example.com/fund" });
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&with_meta).unwrap(),
+    )
+    .unwrap();
+    for args in [&[][..], &["--omit=dev"][..]] {
+        let decision = eval_args(tmp.path(), args).decision;
+        assert!(
+            matches!(decision, Eligibility::Eligible(_)),
+            "normalized metadata {args:?}: expected Eligible, got {decision:?}"
+        );
+    }
+    // The lockfile entry drifting from the unchanged disk manifest falls back too.
+    with_meta["packages"]["vendor/code"]["license"] = json!("ISC");
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&with_meta).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "vendor/code"
+    ));
+    write_target(json!({}));
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    // `npm-package-arg` rejects `link:` (`EUNSUPPORTEDPROTOCOL`) and a `npm:` alias of a
+    // directory ("aliases only work for registry deps"), so neither edge may validate the link.
+    for spec in [
+        "link:../../vendor/code",
+        "npm:@demo/code@file:../../vendor/code",
+    ] {
+        let mut bad_lock = lock.clone();
+        bad_lock["packages"]["packages/api"]["devDependencies"]["@demo/code"] = json!(spec);
+        fs::write(
+            tmp.path().join("packages/api/package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "@demo/api",
+                "version": "1.0.0",
+                "devDependencies": { "@demo/code": spec }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("package-lock.json"),
+            serde_json::to_string_pretty(&bad_lock).unwrap(),
+        )
+        .unwrap();
+        let decision = eval(tmp.path()).decision;
+        assert!(
+            matches!(
+                decision,
+                Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+            ),
+            "{spec}: expected NonWorkspaceLink, got {decision:?}"
+        );
+    }
+    // `FILE:` is a directory spec in any case.
+    let mut upper_lock = lock.clone();
+    upper_lock["packages"]["packages/api"]["devDependencies"]["@demo/code"] =
+        json!("FILE:../../vendor/code");
+    fs::write(
+        tmp.path().join("packages/api/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/api",
+            "version": "1.0.0",
+            "devDependencies": { "@demo/code": "FILE:../../vendor/code" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&upper_lock).unwrap(),
+    )
+    .unwrap();
+    let decision = eval(tmp.path()).decision;
+    assert!(
+        matches!(decision, Eligibility::Eligible(_)),
+        "FILE: expected Eligible, got {decision:?}"
+    );
+    fs::write(
+        tmp.path().join("packages/api/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/api",
+            "version": "1.0.0",
+            "devDependencies": { "@demo/code": "file:../../vendor/code" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Target `name`, `version`, and dependency mismatches fall back before mutating disk.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({ "name": "@demo/wrong", "version": "0.1.0" }))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // Target version mismatch falls back.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.2.0",
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // Target adding a required dependency on disk falls back.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "dependencies": { "missing-pkg": "^1.0.0" },
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // Target with incompatible `os` constraint triggers `IncompatiblePlatform`.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "os": ["win32"],
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::IncompatiblePlatform { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // Target with incompatible `engines` triggers `IncompatibleEngine` when `engine-strict` is on.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "engines": { "node": ">=999.0.0" },
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval_args(tmp.path(), &["--engine-strict"]).decision,
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // Restore valid name.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Workspace requesting a different directory target (`file:../../vendor/other`) falls back even
+    // when `vendor/code` has the matching package name.
+    let mut wrong_dir_lock = lock.clone();
+    wrong_dir_lock["packages"]["packages/api"]["devDependencies"]["@demo/code"] =
+        json!("file:../../vendor/other");
+    fs::write(
+        tmp.path().join("packages/api/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/api",
+            "version": "1.0.0",
+            "devDependencies": { "@demo/code": "file:../../vendor/other" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&wrong_dir_lock).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+    ));
+    fs::write(
+        tmp.path().join("packages/api/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/api",
+            "version": "1.0.0",
+            "devDependencies": { "@demo/code": "file:../../vendor/code" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Target with its own `node_modules` listed in lockfile falls back.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "dependencies": { "sub": "1.0.0" },
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut with_nm = lock.clone();
+    with_nm["packages"]["vendor/code"]["dependencies"] = json!({ "sub": "1.0.0" });
+    with_nm["packages"]["vendor/code/node_modules/sub"] = json!({
+        "version": "1.0.0",
+        "dev": true,
+        "resolved": "https://registry.npmjs.org/sub/-/sub-1.0.0.tgz",
+        "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    });
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&with_nm).unwrap(),
+    )
+    .unwrap();
+    let decision = eval(tmp.path()).decision;
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+        ),
+        "{decision:?}"
+    );
+    write_target(json!({}));
+
+    // 3. An unreferenced entry outside `node_modules` falls back: nothing reaches it, so npm
+    //    prunes it, and it is no link target either.
+    let mut stray = lock.clone();
+    stray["packages"]["vendor/unlinked"] = json!({ "name": "stray", "version": "1.0.0" });
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&stray).unwrap(),
+    )
+    .unwrap();
+    let decision = eval(tmp.path()).decision;
+    assert!(
+        matches!(
+            &decision,
+            Eligibility::Ineligible(
+                IneligibleReason::InvalidLocation { path, .. }
+                    | IneligibleReason::ExtraneousPackage { path, .. }
+            ) if path == "vendor/unlinked"
+        ),
+        "{decision:?}"
+    );
+
+    // 4. Target normalized path escaping root falls back.
+    let mut escaping = lock.clone();
+    escaping["packages"]["node_modules/@demo/code"]["resolved"] = json!("../outside/code");
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&escaping).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::InvalidLocation { .. })
+    ));
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    // 5. Missing target directory falls back.
+    fs::remove_dir_all(tmp.path().join("vendor/code")).unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+    ));
+
+    // 6. Target that is a file (tarball) rather than a directory falls back.
+    fs::write(tmp.path().join("vendor/code"), b"not-a-dir").unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+    ));
+    fs::remove_file(tmp.path().join("vendor/code")).unwrap();
+
+    // 7. Symlinked target directory pointing outside project root falls back.
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().unwrap();
+        fs::write(
+            outside.path().join("package.json"),
+            r#"{"name":"@demo/code","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("vendor/code")).unwrap();
+        assert!(matches!(
+            eval(tmp.path()).decision,
+            Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+        ));
+    }
+}
+
+#[test]
+fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
+    let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let url = "https://cdn.example.com/pkg/pkg-1.0.0.tgz";
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+
+    let root_manifest = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "dependencies": { "pkg": url }
+    })
+    .to_string();
+    let root_manifests = ProjectManifests {
+        root_format: Default::default(),
+        root: npm_reflink_core::lockfile::Manifest::parse(&root_manifest).unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+    let root_lock_raw = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "pkg": url } },
+            "node_modules/pkg": {
+                "version": "1.0.0",
+                "resolved": url,
+                "integrity": sri
+            }
+        }
+    })
+    .to_string();
+    let root_lock = Lockfile::parse(&root_lock_raw).unwrap();
+
+    // npm 12 default (`allow-remote=none`) falls back, while `allow-remote=root` and
+    // `allow-remote=all` accept the root dependency.
+    for (rc, npm_ver, expect_ok) in [
+        ("", "12.2.3", false),
+        ("allow-remote = none\n", "12.2.3", false),
+        ("allow-remote = root\n", "12.2.3", true),
+        ("allow-remote = all\n", "12.2.3", true),
+        ("", "11.21.3", true),
+        ("", "10.9.11", true),
+    ] {
+        let cfg = NpmConfig::from_sources(None, None, Some(rc), &empty_env(), platform.clone())
+            .with_npm_version(npm_ver);
+        let res = Eligibility::evaluate("ci", &[], &cfg, &root_lock, &root_manifests);
+        if expect_ok {
+            match res {
+                Eligibility::Eligible(plan) => {
+                    let spec = plan
+                        .prefetch
+                        .get("node_modules/pkg")
+                        .expect("prefetch spec");
+                    assert!(!spec.allow_remote_all);
+                    assert!(spec.is_root);
+                }
+                other => panic!("expected Eligible for rc={rc:?} npm={npm_ver}, got {other:?}"),
+            }
+        } else {
+            assert!(
+                matches!(
+                    res,
+                    Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
+                        ref key,
+                        ..
+                    }) if key == "allow-remote"
+                ),
+                "expected allow-remote fallback for rc={rc:?} npm={npm_ver}, got {res:?}"
+            );
+        }
+    }
+
+    // Transitive `https://` edge is rejected under `allow-remote=root` even when root also depends
+    // on it, and accepted under `allow-remote=all`.
+    let transitive_manifest = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "dependencies": { "pkg": url, "mid": "1.0.0" }
+    })
+    .to_string();
+    let transitive_manifests = ProjectManifests {
+        root_format: Default::default(),
+        root: npm_reflink_core::lockfile::Manifest::parse(&transitive_manifest).unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+    let transitive_lock_raw = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "pkg": url, "mid": "1.0.0" } },
+            "node_modules/mid": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/mid/-/mid-1.0.0.tgz",
+                "integrity": sri,
+                "dependencies": { "pkg": url }
+            },
+            "node_modules/pkg": {
+                "version": "1.0.0",
+                "resolved": url,
+                "integrity": sri
+            }
+        }
+    })
+    .to_string();
+    let transitive_lock = Lockfile::parse(&transitive_lock_raw).unwrap();
+    let cfg_root = NpmConfig::from_sources(
+        None,
+        None,
+        Some("allow-remote = root\n"),
+        &empty_env(),
+        platform.clone(),
+    )
+    .with_npm_version("12.2.3");
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_root, &transitive_lock, &transitive_manifests),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, .. })
+            if key == "allow-remote"
+    ));
+    let cfg_all = NpmConfig::from_sources(
+        None,
+        None,
+        Some("allow-remote = all\n"),
+        &empty_env(),
+        platform.clone(),
+    )
+    .with_npm_version("12.2.3");
+    assert!(
+        Eligibility::evaluate("ci", &[], &cfg_all, &transitive_lock, &transitive_manifests)
+            .is_eligible()
+    );
+
+    // Keep falling back for `http://`, missing integrity, `sha1-` only, `#` fragment, and `.git`.
+    for (bad_url, bad_int) in [
+        ("http://cdn.example.com/pkg/pkg-1.0.0.tgz", Some(sri)),
+        (url, None),
+        (url, Some("sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=")),
+        (
+            "https://cdn.example.com/pkg/pkg-1.0.0.tgz#deadbeef",
+            Some(sri),
+        ),
+        ("https://cdn.example.com/pkg/pkg.git", Some(sri)),
+    ] {
+        let m_str = json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { "pkg": bad_url }
+        })
+        .to_string();
+        let m = ProjectManifests {
+            root_format: Default::default(),
+            root: npm_reflink_core::lockfile::Manifest::parse(&m_str).unwrap(),
+            workspaces: BTreeMap::new(),
+        };
+        let mut pkg_entry = json!({ "version": "1.0.0", "resolved": bad_url });
+        if let Some(int) = bad_int {
+            pkg_entry["integrity"] = json!(int);
+        }
+        let l_raw = json!({
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0", "dependencies": { "pkg": bad_url } },
+                "node_modules/pkg": pkg_entry
+            }
+        })
+        .to_string();
+        let l = Lockfile::parse(&l_raw).unwrap();
+        assert!(
+            !Eligibility::evaluate("ci", &[], &cfg_all, &l, &m).is_eligible(),
+            "expected fallback for url={bad_url}, integrity={bad_int:?}"
+        );
+    }
+
+    // Query string differences on remote `https://` tarballs must fall back, while identical queries match.
+    let make_query_case = |req_url: &str, resolved_url: &str| {
+        let m_str = json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { "pkg": req_url }
+        })
+        .to_string();
+        let m = ProjectManifests {
+            root_format: Default::default(),
+            root: npm_reflink_core::lockfile::Manifest::parse(&m_str).unwrap(),
+            workspaces: BTreeMap::new(),
+        };
+        let l_raw = json!({
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0", "dependencies": { "pkg": req_url } },
+                "node_modules/pkg": {
+                    "version": "1.0.0",
+                    "resolved": resolved_url,
+                    "integrity": sri
+                }
+            }
+        })
+        .to_string();
+        let l = Lockfile::parse(&l_raw).unwrap();
+        Eligibility::evaluate("ci", &[], &cfg_all, &l, &m)
+    };
+    assert!(matches!(
+        make_query_case(
+            "https://cdn.example.com/pkg/download?v=2",
+            "https://cdn.example.com/pkg/download?v=1",
+        ),
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
+    assert!(
+        make_query_case(
+            "https://cdn.example.com/pkg/download?v=2",
+            "https://cdn.example.com/pkg/download?v=2",
+        )
+        .is_eligible()
+    );
+
+    // `dep-valid.js` compares the whole fetch spec, so a different userinfo falls back too.
+    assert!(matches!(
+        make_query_case(
+            "https://alice@cdn.example.com/pkg/pkg-1.0.0.tgz",
+            "https://bob@cdn.example.com/pkg/pkg-1.0.0.tgz",
+        ),
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
+    assert!(matches!(
+        make_query_case(
+            "https://cdn.example.com/pkg/pkg-1.0.0.tgz",
+            "https://alice@cdn.example.com/pkg/pkg-1.0.0.tgz",
+        ),
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
+
+    // `npm-package-arg` rejects a `npm:` alias of a remote tarball ("aliases only work for
+    // registry deps"), so it falls back for npm to report the error.
+    let alias = make_query_case(&format!("npm:pkg@{url}"), url);
+    assert!(
+        matches!(
+            alias,
+            Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+        ),
+        "expected NonRegistryResolved for a remote alias, got {alias:?}"
+    );
+}
+
+/// Without `engine-strict`, the plan lists the `EBADENGINE` warnings npm's `buildIdealTree` logs,
+/// in its order. Expected from `npm ci` on npm 10.9, 11.21 and 12.2 with the same project: the
+/// root, then non-link entries in lockfile order (a workspace or non-workspace link target outside
+/// `node_modules` read from its `package.json`), then every link with its target's lockfile entry.
+/// `required` keeps source key order; no version prints `package: undefined`; optional entries
+/// never warn; omitted ones warn only where Arborist doesn't skip them (npm 10, npm 11.0).
+#[test]
+fn engine_warnings_follow_arborist_inventory_without_engine_strict() {
+    let sri = format!("sha512-{}==", "A".repeat(86));
+    let reg = |name: &str| format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz");
+    let eng = r#""engines":{"node":">=99"}"#;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for sub in ["packages/w", "packages/nv", "vendor/l"] {
+        fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    fs::write(
+        root.join("package.json"),
+        format!(
+            r#"{{"name":"p","version":"1.0.0",{eng},"workspaces":["packages/*"],"dependencies":{{"x":"npm:y@1.0.0","b":"1.0.0","l":"file:vendor/l"}},"devDependencies":{{"d":"1.0.0"}},"optionalDependencies":{{"o":"1.0.0"}}}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("packages/w/package.json"),
+        format!(r#"{{"name":"w","version":"2.0.0",{eng}}}"#),
+    )
+    .unwrap();
+    fs::write(
+        root.join("packages/nv/package.json"),
+        format!(r#"{{"name":"nv",{eng}}}"#),
+    )
+    .unwrap();
+    fs::write(
+        root.join("vendor/l/package.json"),
+        r#"{"name":"l","version":"3.0.0","engines":{"node":">=98"}}"#,
+    )
+    .unwrap();
+    let pkg = |name: &str, extra: &str| {
+        format!(
+            r#""version":"1.0.0","resolved":"{}","integrity":"{sri}"{extra}"#,
+            reg(name)
+        )
+    };
+    let lock = format!(
+        r#"{{"name":"p","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{{
+"":{{"name":"p","version":"1.0.0","workspaces":["packages/*"],{eng},"dependencies":{{"x":"npm:y@1.0.0","b":"1.0.0","l":"file:vendor/l"}},"devDependencies":{{"d":"1.0.0"}},"optionalDependencies":{{"o":"1.0.0"}}}},
+"node_modules/x":{{"name":"y",{x}}},
+"node_modules/b":{{{b}}},
+"node_modules/d":{{{d}}},
+"node_modules/o":{{{o}}},
+"node_modules/w":{{"resolved":"packages/w","link":true}},
+"node_modules/nv":{{"resolved":"packages/nv","link":true}},
+"node_modules/l":{{"resolved":"vendor/l","link":true}},
+"packages/w":{{"version":"2.0.0",{eng}}},
+"packages/nv":{{{eng}}},
+"vendor/l":{{"version":"3.0.0","engines":{{"node":">=98"}}}}
+}}}}"#,
+        x = pkg("y", r#","engines":{"npm":">=1","node":">=99"}"#),
+        b = pkg("b", r#","engines":["node >=99"]"#),
+        d = pkg("d", &format!(r#","dev":true,{eng}"#)),
+        o = pkg("o", &format!(r#","optional":true,{eng}"#)),
+    );
+    fs::write(root.join("package-lock.json"), lock).unwrap();
+
+    let warnings = |runtime: &NpmRuntime, argv: &[&str]| -> Vec<(Option<String>, String)> {
+        let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+        let decision = evaluate_dir(
+            root,
+            &argv,
+            Platform::new("linux", "x64", Some("glibc")),
+            &empty_env(),
+            None,
+            Some(runtime),
+        );
+        let Eligibility::Eligible(plan) = decision else {
+            panic!("expected eligible, got {decision:?}");
+        };
+        for w in &plan.engine_warnings {
+            assert_eq!(w.node.as_deref(), Some("v22.0.0"));
+        }
+        plan.engine_warnings
+            .iter()
+            .map(|w| (w.id.clone(), w.required_json.clone()))
+            .collect()
+    };
+    let n99 = r#"{"node":">=99"}"#.to_owned();
+    let expected = |with_dev: bool| {
+        let mut out = vec![
+            (Some("p@1.0.0".to_owned()), n99.clone()),
+            (
+                Some("y@1.0.0".to_owned()),
+                r#"{"npm":">=1","node":">=99"}"#.to_owned(),
+            ),
+        ];
+        if with_dev {
+            out.push((Some("d@1.0.0".to_owned()), n99.clone()));
+        }
+        // The link target's lockfile entry must match its `package.json`, or the install falls
+        // back, so both of its warnings carry the same `engines`.
+        for _ in 0..2 {
+            out.push((Some("w@2.0.0".to_owned()), n99.clone()));
+            out.push((None, n99.clone()));
+            out.push((Some("l@3.0.0".to_owned()), r#"{"node":">=98"}"#.to_owned()));
+        }
+        out
+    };
+
+    let (_old, old_npm) = npm_runtime_with_version("10.9.4");
+    assert_eq!(warnings(&old_npm, &["ci"]), expected(true));
+    assert_eq!(warnings(&old_npm, &["ci", "--omit=dev"]), expected(true));
+    let (_new, new_npm) = npm_runtime_with_version("11.21.3");
+    let arborist = new_npm
+        .npm_dir
+        .join("node_modules/@npmcli/arborist/lib/arborist");
+    fs::create_dir_all(&arborist).unwrap();
+    fs::write(
+        arborist.join("build-ideal-tree.js"),
+        "  async #checkEngineAndPlatform () {\n    if (!node.optional && !node.shouldOmit(omitSet)) {}\n  }\n",
+    )
+    .unwrap();
+    assert_eq!(warnings(&new_npm, &["ci"]), expected(true));
+    assert_eq!(warnings(&new_npm, &["ci", "--omit=dev"]), expected(false));
+    let npm_of = |npm: &NpmRuntime| {
+        let argv = ["ci".to_owned()];
+        match evaluate_dir(
+            root,
+            &argv,
+            Platform::new("linux", "x64", Some("glibc")),
+            &empty_env(),
+            None,
+            Some(npm),
+        ) {
+            Eligibility::Eligible(plan) => plan.engine_warnings[0].npm.clone(),
+            other => panic!("expected eligible, got {other:?}"),
+        }
+    };
+    assert_eq!(npm_of(&new_npm).as_deref(), Some("11.21.3"));
+
+    // `engine-strict` fails the install in npm instead, so the Fast-Path falls back.
+    assert!(matches!(
+        evaluate_dir(
+            root,
+            &["ci".to_owned(), "--engine-strict".to_owned()],
+            Platform::new("linux", "x64", Some("glibc")),
+            &empty_env(),
+            None,
+            Some(&new_npm),
+        ),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { .. })
+    ));
+}
+
+/// Workspace `packages/a` lists `kind-of` in both `dependencies` and `devDependencies`, so Arborist
+/// keeps the `dev` edge and npm's `calcDepFlags` makes `kind-of` and `is-buffer` (which only
+/// `kind-of` needs) `dev`, while the lockfile records both as prod. `packages/a` also has the
+/// `devDependencies` entry `is-odd` with `is_odd_spec`, locked at `3.0.1` in its own
+/// `node_modules`. `root_extra` is merged into the root `package.json`.
+#[cfg(test)]
+fn write_dev_flag_project(
+    dir: &std::path::Path,
+    is_odd_spec: &str,
+    root_extra: serde_json::Value,
+) -> String {
+    fs::create_dir_all(dir.join("packages/a")).unwrap();
+    let mut root = serde_json::json!({
+        "name": "root",
+        "version": "1.0.0",
+        "workspaces": ["packages/a"],
+        "dependencies": { "is-number": "7.0.0" }
+    });
+    for (key, value) in root_extra.as_object().unwrap() {
+        root[key] = value.clone();
+    }
+    fs::write(dir.join("package.json"), root.to_string()).unwrap();
+    let ws = serde_json::json!({
+        "name": "a",
+        "version": "1.0.0",
+        "dependencies": { "kind-of": "6.0.3" },
+        "devDependencies": { "is-odd": is_odd_spec, "kind-of": "6.0.3" }
+    });
+    fs::write(dir.join("packages/a/package.json"), ws.to_string()).unwrap();
+    let mut kind_of = registry_entry("kind-of", "6.0.3");
+    kind_of["dependencies"] = serde_json::json!({ "is-buffer": "^1.1.5" });
+    let mut is_odd = registry_entry("is-odd", "3.0.1");
+    is_odd["dev"] = serde_json::Value::Bool(true);
+    let lock = serde_json::json!({
+        "lockfileVersion": 3,
+        "name": "root",
+        "packages": {
+            "": {
+                "dependencies": { "is-number": "7.0.0" },
+                "name": "root",
+                "version": "1.0.0",
+                "workspaces": ["packages/a"]
+            },
+            "node_modules/a": { "link": true, "resolved": "packages/a" },
+            "node_modules/is-number": registry_entry("is-number", "7.0.0"),
+            "packages/a": {
+                "dependencies": { "kind-of": "6.0.3" },
+                "devDependencies": { "is-odd": is_odd_spec, "kind-of": "6.0.3" },
+                "version": "1.0.0"
+            },
+            "packages/a/node_modules/is-buffer": registry_entry("is-buffer", "1.1.6"),
+            "packages/a/node_modules/is-odd": is_odd,
+            "packages/a/node_modules/kind-of": kind_of
+        },
+        "requires": true,
+        "version": "1.0.0"
+    });
+    let text = format!("{}\n", serde_json::to_string_pretty(&lock).unwrap());
+    fs::write(dir.join("package-lock.json"), &text).unwrap();
+    text
+}
+
+const DEV_BY_NPM: [&str; 2] = [
+    "packages/a/node_modules/is-buffer",
+    "packages/a/node_modules/kind-of",
+];
+
+#[test]
+fn npm_ci_takes_the_dependency_flags_npm_computes_from_npm_11_11_1() {
+    let dir = TempDir::new().unwrap();
+    let text = write_dev_flag_project(dir.path(), "3.0.1", json!({}));
+    let manifests = ProjectManifests::load_from_dir(dir.path()).unwrap();
+
+    for version in ["11.11.1", "11.21.3", "12.2.3"] {
+        let decision = evaluate_extraneous_project(dir.path(), version, &["ci"]);
+        let Eligibility::Eligible(plan) = &decision else {
+            panic!("npm {version} ci: {decision:?}");
+        };
+        for loc in DEV_BY_NPM {
+            let node = plan.nodes.iter().find(|n| n.path == loc).unwrap();
+            assert!(
+                node.dev && !node.optional && !node.peer,
+                "npm {version}: {node:?}"
+            );
+        }
+        let hidden =
+            npm_reflink_core::hidden_lockfile::format_hidden_lockfile(&text, plan, &manifests)
+                .unwrap();
+        let hidden: serde_json::Value = serde_json::from_str(&hidden).unwrap();
+        for loc in DEV_BY_NPM {
+            assert_eq!(
+                hidden["packages"][loc]["dev"],
+                json!(true),
+                "npm {version} {loc}"
+            );
+        }
+        assert_eq!(
+            hidden["packages"]["node_modules/is-number"].get("dev"),
+            None
+        );
+
+        // `--omit=dev` leaves out what npm computes as `dev`, not what the lockfile records.
+        let omitted = evaluate_extraneous_project(dir.path(), version, &["ci", "--omit=dev"]);
+        let paths = planned_paths(&omitted);
+        for loc in DEV_BY_NPM {
+            assert!(
+                !paths.contains(loc),
+                "npm {version} --omit=dev installs {loc}"
+            );
+        }
+        assert!(paths.contains("node_modules/is-number"));
+    }
+
+    // Before npm 11.11.1, `npm ci` keeps the lockfile's flags.
+    for version in ["10.9.11", "11.11.0"] {
+        let decision = evaluate_extraneous_project(dir.path(), version, &["ci", "--omit=dev"]);
+        let Eligibility::Eligible(plan) = &decision else {
+            panic!("npm {version} ci: {decision:?}");
+        };
+        for loc in DEV_BY_NPM {
+            let node = plan.nodes.iter().find(|n| n.path == loc).unwrap();
+            assert!(
+                !node.dev,
+                "npm {version} keeps the lockfile flags: {node:?}"
+            );
+        }
+    }
+
+    // Without npm's version, which flags `npm ci` uses is unknown.
+    let decision = evaluate_dir(
+        dir.path(),
+        &["ci".to_owned()],
+        Platform::new("linux", "x64", Some("glibc")),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::DependencyFlags { ref path, .. })
+                if path == DEV_BY_NPM[0]
+        ),
+        "{decision:?}"
+    );
+}
+
+#[test]
+fn npm_install_with_recomputed_flags_goes_to_the_post_resolve_fast_path() {
+    let dir = TempDir::new().unwrap();
+    write_dev_flag_project(dir.path(), "3.0.1", json!({}));
+    let (_install, runtime) = npm_runtime_with_version("12.2.3");
+    let platform = Platform::new("linux", "x64", Some("glibc"));
+    let evaluated = evaluate_dir_with_integrity_dirs(
+        dir.path(),
+        None,
+        &["install".to_owned()],
+        platform.clone(),
+        &empty_env(),
+        None,
+        Some(&runtime),
+        &IntegrityDirs::default(),
+    );
+    assert!(
+        matches!(
+            evaluated.decision,
+            Eligibility::Ineligible(IneligibleReason::DependencyFlags { .. })
+        ),
+        "{:?}",
+        evaluated.decision
+    );
+    assert!(
+        evaluated.resolvable,
+        "npm install saves the flags npm computes"
+    );
+
+    // The tree Arborist resolved carries npm's own flags, which the Fast-Path takes as they are.
+    let resolved = fs::read_to_string(dir.path().join("package-lock.json")).unwrap();
+    let dirs = IntegrityDirs {
+        resolved_lockfile: Some(std::sync::Arc::from(resolved.as_str())),
+        ..IntegrityDirs::default()
+    };
+    let evaluated = evaluate_dir_with_integrity_dirs(
+        dir.path(),
+        None,
+        &["install".to_owned()],
+        platform,
+        &empty_env(),
+        None,
+        Some(&runtime),
+        &dirs,
+    );
+    assert!(
+        matches!(evaluated.decision, Eligibility::Eligible(_)),
+        "{:?}",
+        evaluated.decision
+    );
+}
+
+#[test]
+fn an_invalid_workspace_edge_sends_the_install_to_npm() {
+    // npm resolves `is-odd@^2.0.0` again for the workspace: what it places, and which duplicates
+    // its `pruneDedupable` then removes, depends on the registry.
+    let dir = TempDir::new().unwrap();
+    write_dev_flag_project(dir.path(), "^2.0.0", json!({}));
+    for version in ["10.9.11", "11.21.3", "12.2.3"] {
+        let decision = evaluate_extraneous_project(dir.path(), version, &["ci"]);
+        assert!(
+            matches!(
+                &decision,
+                Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { path, detail })
+                    if path == "packages/a" && detail.contains("`is-odd` (`^2.0.0`)")
+            ),
+            "npm {version}: {decision:?}"
+        );
+        // npm resolves the edge, then the Fast-Path installs the tree it resolved.
+        let (_install, runtime) = npm_runtime_with_version(version);
+        for argv in [&["ci"][..], &["ci", "--omit=dev"][..], &["install"][..]] {
+            let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+            let evaluated = evaluate_dir_with_integrity_dirs(
+                dir.path(),
+                None,
+                &argv,
+                Platform::new("linux", "x64", Some("glibc")),
+                &empty_env(),
+                None,
+                Some(&runtime),
+                &IntegrityDirs::default(),
+            );
+            assert!(evaluated.resolvable, "npm {version} {argv:?}");
+        }
+    }
+
+    // A root override that applies to the edge and gives it a spec the locked version satisfies
+    // keeps it valid: unqualified, range-qualified, or an alias of the same package.
+    for overrides in [
+        json!({ "is-odd": "3.0.1" }),
+        json!({ "is-odd@^2": "3.0.1" }),
+        json!({ "is-odd": "npm:is-odd@^3.0.0" }),
+    ] {
+        let dir = TempDir::new().unwrap();
+        write_dev_flag_project(dir.path(), "^2.0.0", json!({ "overrides": overrides }));
+        let decision = evaluate_extraneous_project(dir.path(), "12.2.3", &["ci"]);
+        assert!(
+            matches!(decision, Eligibility::Eligible(_)),
+            "{overrides}: {decision:?}"
+        );
+        // `npm install` saves the dependency flags npm computes for this lockfile, which a later
+        // check reports; no edge goes back to the resolver.
+        let decision = evaluate_extraneous_project(dir.path(), "12.2.3", &["install"]);
+        assert!(
+            matches!(
+                decision,
+                Eligibility::Ineligible(IneligibleReason::DependencyFlags { .. })
+            ),
+            "{overrides} install: {decision:?}"
+        );
+    }
+
+    // An override for the same name that doesn't apply to the edge leaves it invalid: a range
+    // that doesn't intersect `^2.0.0` (npm's Arborist marks the edge `INVALID`), or a rule nested
+    // under a parent the edge doesn't leave from.
+    for overrides in [
+        json!({ "is-odd@^3": "3.0.1" }),
+        json!({ "kind-of": { "is-odd": "3.0.1" } }),
+    ] {
+        let dir = TempDir::new().unwrap();
+        write_dev_flag_project(dir.path(), "^2.0.0", json!({ "overrides": overrides }));
+        let mut resolved: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("package-lock.json")).unwrap(),
+        )
+        .unwrap();
+        let mut is_odd = registry_entry("is-odd", "2.0.0");
+        is_odd["dev"] = serde_json::Value::Bool(true);
+        resolved["packages"]["packages/a/node_modules/is-odd"] = is_odd;
+        let resolved = resolved.to_string();
+        for version in ["10.9.11", "11.21.3", "12.2.3"] {
+            let (_install, runtime) = npm_runtime_with_version(version);
+            for argv in [&["ci"][..], &["install"][..]] {
+                let decision = evaluate_extraneous_project(dir.path(), version, argv);
+                assert!(
+                    matches!(
+                        &decision,
+                        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { path, detail })
+                            if path == "packages/a" && detail.contains("`is-odd` (`^2.0.0`)")
+                    ),
+                    "{overrides} npm {version} {argv:?}: {decision:?}"
+                );
+                let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+                let evaluate = |dirs: &IntegrityDirs| {
+                    evaluate_dir_with_integrity_dirs(
+                        dir.path(),
+                        None,
+                        &argv,
+                        Platform::new("linux", "x64", Some("glibc")),
+                        &empty_env(),
+                        None,
+                        Some(&runtime),
+                        dirs,
+                    )
+                };
+                assert!(
+                    evaluate(&IntegrityDirs::default()).resolvable,
+                    "{overrides} npm {version} {argv:?}"
+                );
+                // The tree Arborist resolves keeps the Fast-Path.
+                let evaluated = evaluate(&IntegrityDirs {
+                    resolved_lockfile: Some(std::sync::Arc::from(resolved.as_str())),
+                    ..IntegrityDirs::default()
+                });
+                assert!(
+                    matches!(evaluated.decision, Eligibility::Eligible(_)),
+                    "{overrides} npm {version} {argv:?} resolved: {:?}",
+                    evaluated.decision
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_invalid_optional_peer_of_the_root_is_a_problem_unless_npm_ci_skips_it() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"kind-of":"6.0.3"},"peerDependencies":{"is-number":"^6.0.0"},"peerDependenciesMeta":{"is-number":{"optional":true}}}"#,
+    )
+    .unwrap();
+    // `kind-of` keeps the `is-number` the optional peer doesn't accept.
+    let mut kind_of = registry_entry("kind-of", "6.0.3");
+    kind_of["dependencies"] = json!({ "is-number": "^7.0.0" });
+    let lock = json!({
+        "lockfileVersion": 3,
+        "name": "root",
+        "packages": {
+            "": {
+                "name": "root",
+                "version": "1.0.0",
+                "dependencies": { "kind-of": "6.0.3" },
+                "peerDependencies": { "is-number": "^6.0.0" },
+                "peerDependenciesMeta": { "is-number": { "optional": true } }
+            },
+            "node_modules/is-number": registry_entry("is-number", "7.0.0"),
+            "node_modules/kind-of": kind_of
+        },
+        "requires": true,
+        "version": "1.0.0"
+    });
+    fs::write(dir.path().join("package-lock.json"), lock.to_string()).unwrap();
+    let raw = fs::read_to_string(dir.path().join("package-lock.json")).unwrap();
+    let lockfile = Lockfile::parse(&raw).unwrap();
+    let manifests = ProjectManifests::load_from_dir(dir.path()).unwrap();
+    let platform = Platform::new("linux", "x64", Some("glibc"));
+    let evaluate = |skips: bool, command: &str| {
+        let config = NpmConfig::new(platform.clone())
+            .with_npm_version("11.21.3")
+            .with_ci_prunes_extraneous(true)
+            .with_ci_skips_invalid_peer_optional(skips);
+        Eligibility::evaluate_for_platform(command, &[], &config, &platform, &lockfile, &manifests)
+    };
+    assert!(matches!(evaluate(true, "ci"), Eligibility::Eligible(_)));
+    for (skips, command) in [(false, "ci"), (true, "install")] {
+        let decision = evaluate(skips, command);
+        assert!(
+            matches!(
+                &decision,
+                Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { path, .. })
+                    if path.is_empty()
+            ),
+            "{command} skips={skips}: {decision:?}"
+        );
+    }
+}
+
+/// The lockfile `npm install --package-lock-only` (npm 12.2.3) writes for a root that depends on
+/// `file:vendor/code`, whose only `devDependencies` entry is `extra: file:../extra`.
+const DEV_LINK_LOCK: &str = r#"{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "root",
+      "version": "1.0.0",
+      "dependencies": {
+        "@demo/code": "file:vendor/code"
+      }
+    },
+    "node_modules/@demo/code": {
+      "resolved": "vendor/code",
+      "link": true
+    },
+    "node_modules/extra": {
+      "resolved": "vendor/extra",
+      "link": true
+    },
+    "vendor/code": {
+      "name": "@demo/code",
+      "version": "0.1.0",
+      "devDependencies": {
+        "extra": "file:../extra"
+      }
+    },
+    "vendor/extra": {
+      "version": "2.0.0",
+      "dev": true,
+      "bin": {
+        "extra": "cli.js"
+      }
+    }
+  }
+}
+"#;
+
+/// The Hidden Lockfile npm 12.2.3 writes for [`DEV_LINK_LOCK`], without and with `--omit=dev`.
+const DEV_LINK_HIDDEN: [&str; 2] = [
+    r#"{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "node_modules/@demo/code": {
+      "resolved": "vendor/code",
+      "link": true
+    },
+    "node_modules/extra": {
+      "resolved": "vendor/extra",
+      "link": true
+    },
+    "vendor/code": {
+      "name": "@demo/code",
+      "version": "0.1.0",
+      "devDependencies": {
+        "extra": "file:../extra"
+      }
+    },
+    "vendor/extra": {
+      "version": "2.0.0",
+      "dev": true,
+      "bin": {
+        "extra": "cli.js"
+      }
+    }
+  }
+}"#,
+    r#"{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "node_modules/@demo/code": {
+      "resolved": "vendor/code",
+      "link": true
+    },
+    "vendor/code": {
+      "name": "@demo/code",
+      "version": "0.1.0",
+      "devDependencies": {
+        "extra": "file:../extra"
+      }
+    },
+    "vendor/extra": {
+      "version": "2.0.0",
+      "dev": true,
+      "bin": {
+        "extra": "cli.js"
+      }
+    }
+  }
+}"#,
+];
+
+/// Arborist loads the `devDependencies` of every link target outside `node_modules` (`isTop`),
+/// not only of the root and workspaces. `vendor/code` reaches the link `node_modules/extra` only
+/// through one, so without that edge the link had no incoming spec and the install fell back.
+#[test]
+fn a_link_target_outside_node_modules_loads_its_dev_dependencies() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("vendor/code")).unwrap();
+    fs::create_dir_all(root.join("vendor/extra")).unwrap();
+    let root_manifest = json!({"name": "root", "version": "1.0.0", "dependencies": {"@demo/code": "file:vendor/code"}});
+    fs::write(root.join("package.json"), root_manifest.to_string()).unwrap();
+    fs::write(
+        root.join("vendor/code/package.json"),
+        r#"{"name":"@demo/code","version":"0.1.0","devDependencies":{"extra":"file:../extra"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("vendor/extra/package.json"),
+        r#"{"name":"extra","version":"2.0.0","bin":{"extra":"cli.js"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("vendor/extra/cli.js"), "#!/usr/bin/env node\n").unwrap();
+    fs::write(root.join("package-lock.json"), DEV_LINK_LOCK).unwrap();
+    let manifests = ProjectManifests::load_from_dir(root).unwrap();
+    let link = |plan: &npm_reflink_core::eligibility::Plan, path: &str| {
+        let node = plan.nodes.iter().find(|n| n.path == path);
+        node.map(|n| match &n.kind {
+            PlannedNodeKind::Link { link_target } => (link_target.clone(), n.dev),
+            other => panic!("{path}: {other:?}"),
+        })
+    };
+    let hidden = |plan: &npm_reflink_core::eligibility::Plan| -> String {
+        npm_reflink_core::hidden_lockfile::format_hidden_lockfile(DEV_LINK_LOCK, plan, &manifests)
+            .unwrap()
+    };
+
+    for version in ["10.9.4", "12.2.3"] {
+        for cmd in ["ci", "install"] {
+            let decision = evaluate_extraneous_project(root, version, &[cmd]);
+            let Eligibility::Eligible(plan) = &decision else {
+                panic!("npm {version} {cmd}: {decision:?}");
+            };
+            assert_eq!(
+                link(plan, "node_modules/@demo/code"),
+                Some(("vendor/code".to_owned(), false))
+            );
+            assert_eq!(
+                link(plan, "node_modules/extra"),
+                Some(("vendor/extra".to_owned(), true))
+            );
+            let extra = plan
+                .nodes
+                .iter()
+                .find(|n| n.path == "node_modules/extra")
+                .unwrap();
+            assert_eq!(extra.bins.get("extra").map(String::as_str), Some("cli.js"));
+            assert_eq!(
+                hidden(plan).trim_end(),
+                DEV_LINK_HIDDEN[0],
+                "npm {version} {cmd}"
+            );
+        }
+
+        let decision = evaluate_extraneous_project(root, version, &["ci", "--omit=dev"]);
+        let Eligibility::Eligible(plan) = &decision else {
+            panic!("npm {version} ci --omit=dev: {decision:?}");
+        };
+        assert!(link(plan, "node_modules/@demo/code").is_some());
+        assert_eq!(link(plan, "node_modules/extra"), None);
+        assert!(plan.omitted.contains("node_modules/extra"));
+        assert_eq!(hidden(plan).trim_end(), DEV_LINK_HIDDEN[1], "npm {version}");
+    }
+
+    // The target gets no root privileges: under `allow-directory=root` its directory edge still
+    // falls back, as for a target without `devDependencies`.
+    fs::write(root.join(".npmrc"), "allow-directory=root\n").unwrap();
+    let decision = evaluate_extraneous_project(root, "12.2.3", &["ci"]);
+    assert!(
+        matches!(
+            &decision,
+            Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { key, path, .. })
+                if key == "allow-directory" && path.as_deref() == Some("node_modules/extra")
+        ),
+        "{decision:?}"
+    );
+    fs::remove_file(root.join(".npmrc")).unwrap();
+
+    // A registry package in `node_modules` is no top node: a `devDependencies` entry nothing
+    // resolves stays out of the graph instead of failing the install.
+    let mut lock: serde_json::Value = serde_json::from_str(DEV_LINK_LOCK).unwrap();
+    lock["packages"][""]["dependencies"]["reg"] = json!("1.0.0");
+    let mut reg = registry_entry("reg", "1.0.0");
+    reg["devDependencies"] = json!({"ghost": "1.0.0"});
+    lock["packages"]["node_modules/reg"] = reg;
+    fs::write(
+        root.join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+    let mut with_reg = root_manifest;
+    with_reg["dependencies"]["reg"] = json!("1.0.0");
+    fs::write(root.join("package.json"), with_reg.to_string()).unwrap();
+    let decision = evaluate_extraneous_project(root, "12.2.3", &["ci"]);
+    assert!(matches!(decision, Eligibility::Eligible(_)), "{decision:?}");
 }

@@ -524,6 +524,18 @@ impl NpmRuntime {
         self.npm_semver().map(|version| version >= (11, 11, 1))
     }
 
+    /// Whether `#problemEdges` skips an invalid `peerOptional` edge when the install saves nothing
+    /// (`npm ci`), or `None` when unknown. npm/cli#8726 (npm 11.10.1 has it, npm 10.9.9 doesn't)
+    /// added the `this.options.save !== false` check; before, `npm ci` resolved such an edge again.
+    pub fn ci_skips_invalid_peer_optional(&self) -> Option<bool> {
+        let src = fs::read_to_string(
+            self.npm_dir
+                .join("node_modules/@npmcli/arborist/lib/arborist/build-ideal-tree.js"),
+        )
+        .ok()?;
+        Some(src.contains("this.options.save !== false"))
+    }
+
     /// Which `calcDepFlags` the active npm runs, or `None` when unknown: npm 11.6.3+ and 12 leave
     /// a package only optional peers reach `extraneous` (`calc-dep-flags.js` checks
     /// `peer && optional`), while npm 10 and 11.0.0 to 11.6.2 (built on `treeverse`) count every
@@ -839,6 +851,10 @@ pub struct NpmConfig {
     /// Optional explicit override for whether `npm ci` prunes extraneous lockfile entries (used
     /// in tests; `None` probes `npm_dir` lazily when the lockfile has such entries).
     ci_prunes_extraneous: Option<bool>,
+    /// Optional explicit override for whether `npm ci` leaves an invalid `peerOptional` edge of the
+    /// root or a workspace alone (used in tests; `None` probes `npm_dir` lazily when the lockfile
+    /// has one).
+    ci_skips_invalid_peer_optional: Option<bool>,
     /// Optional explicit override for whether `bin-links`'s `get-paths.js` (and
     /// `isolated-reifier.js` under `linked`) normalizes `pkg.bin` before checking `.bin` paths
     /// (used in tests; `None` probes `npm_dir` lazily only for unnormalized `bin` entries).
@@ -878,6 +894,7 @@ impl NpmConfig {
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
             ci_prunes_extraneous: None,
+            ci_skips_invalid_peer_optional: None,
             bin_paths_normalizes_bin: None,
         }
     }
@@ -1019,6 +1036,13 @@ impl NpmConfig {
         self
     }
 
+    /// Overrides whether `npm ci` leaves an invalid `peerOptional` edge of the root or a workspace
+    /// alone (for tests without an installed npm directory).
+    pub fn with_ci_skips_invalid_peer_optional(mut self, skips: bool) -> Self {
+        self.ci_skips_invalid_peer_optional = Some(skips);
+        self
+    }
+
     /// Overrides whether `bin-links/lib/get-paths.js` normalizes `pkg.bin` before checking `.bin`
     /// paths (for tests without an installed npm directory).
     pub fn with_bin_paths_normalizes_bin(mut self, normalizes: bool) -> Self {
@@ -1032,6 +1056,17 @@ impl NpmConfig {
             npm_dir: npm_dir.clone(),
             node_version: None,
         })
+    }
+
+    /// Whether the active npm's `npm ci` leaves an invalid `peerOptional` edge of the root or a
+    /// workspace alone (see [`NpmRuntime::ci_skips_invalid_peer_optional`]), or `None` when
+    /// unknown.
+    pub(crate) fn ci_skips_invalid_peer_optional(&self) -> Option<bool> {
+        if let Some(explicit) = self.ci_skips_invalid_peer_optional {
+            return Some(explicit);
+        }
+        self.runtime_probe()
+            .and_then(|runtime| runtime.ci_skips_invalid_peer_optional())
     }
 
     /// Whether the active npm's `npm ci` prunes extraneous lockfile entries (see
@@ -1169,6 +1204,7 @@ impl NpmConfig {
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
             ci_prunes_extraneous: None,
+            ci_skips_invalid_peer_optional: None,
             bin_paths_normalizes_bin: None,
         }
     }
@@ -1268,6 +1304,7 @@ impl NpmConfig {
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
             ci_prunes_extraneous: None,
+            ci_skips_invalid_peer_optional: None,
             bin_paths_normalizes_bin: None,
         }
     }
@@ -1620,6 +1657,7 @@ impl Eligibility {
             None,
             &mut FirstReason,
             &mut NoLookup,
+            false,
         ) {
             Ok(plan) => Self::Eligible(Box::new(plan)),
             Err(reason) => Self::Ineligible(reason),
@@ -1717,6 +1755,10 @@ pub struct Plan {
     /// lockfile again. Never serialized.
     #[serde(skip)]
     pub deprecations: BTreeMap<String, String>,
+    /// The `EBADENGINE` warnings npm logs building the ideal tree without `engine-strict`, in its
+    /// order (see [`collect_engine_warnings`]). Never serialized.
+    #[serde(skip)]
+    pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
     /// With `npm install`, the `package-lock.json` npm saves after a fresh materialization once
     /// dependency scripts succeed (extraneous pruning and/or normalized `bin` entries). `None`
     /// when npm leaves the lockfile as it is. Never serialized.
@@ -1756,6 +1798,16 @@ pub struct Plan {
     /// materializes. `None` removes `bin`. Never serialized.
     #[serde(skip)]
     pub materialize_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>>,
+    /// Non-workspace `file:` link target paths whose `package.json` on disk declares `bin`, so
+    /// Hidden Lockfile formatting normalizes their `bin` entry from disk like a workspace target.
+    /// Never serialized.
+    #[serde(skip)]
+    pub(crate) link_target_bins: BTreeSet<String>,
+    /// The flags npm's `calcDepFlags` gives the lockfile entries whose recorded flags differ, by
+    /// location (see [`crate::ideal_tree`]). `nodes` already carries them; the Hidden Lockfile
+    /// writes them over the entries it copies. Never serialized.
+    #[serde(skip)]
+    pub(crate) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
 }
 
 /// Whether npm normalizes `node`'s `bin` during materialization: `bin-links` mutates
@@ -1905,6 +1957,9 @@ pub struct IntegrityFetch {
 pub struct PrefetchSpec {
     /// npm 11 and 12 also pass `allowRemote: 'all'`, because `#isRegistryResolvedTarball` holds.
     pub allow_remote_all: bool,
+    /// At least one incoming edge is from the project root or a workspace (`reify.js` `_isRoot`),
+    /// needed by `pacote` under `allow-remote=root` for non-registry `https://` tarballs.
+    pub is_root: bool,
 }
 
 fn default_loglevel() -> String {
@@ -2128,6 +2183,12 @@ pub enum IneligibleReason {
         path: String,
         detail: String,
     },
+    /// npm recomputes a lockfile entry's `dev`, `optional`, `devOptional` or `peer` flag while it
+    /// loads the lockfile, and the Fast-Path Install can't reproduce the result.
+    DependencyFlags {
+        path: String,
+        detail: String,
+    },
     /// A lockfile entry has an unmodeled `bin` field or requires a lockfile rewrite that the
     /// Fast-Path Install can't reproduce safely.
     UnnormalizedBin {
@@ -2299,6 +2360,12 @@ impl fmt::Display for IneligibleReason {
             Self::ExtraneousPackage { path, detail } => {
                 write!(f, "extraneous lockfile entry at `{path}`: {detail}")
             }
+            Self::DependencyFlags { path, detail } => {
+                write!(
+                    f,
+                    "npm recomputes the dependency flags of `{path}`: {detail}"
+                )
+            }
             Self::UnnormalizedBin { path, detail } => {
                 write!(f, "unnormalized `bin` in lockfile entry `{path}`: {detail}")
             }
@@ -2387,6 +2454,7 @@ impl IneligibleReason {
             | Self::BundledDependency { path, .. }
             | Self::NestedShrinkwrap { path }
             | Self::ExtraneousPackage { path, .. }
+            | Self::DependencyFlags { path, .. }
             | Self::UnnormalizedBin { path, .. }
             | Self::NonWorkspaceLink { path, .. }
             | Self::MissingLinkTarget { path, .. }
@@ -2423,6 +2491,7 @@ impl IneligibleReason {
             }
             Self::NestedShrinkwrap { .. } => "nested shrinkwrap (not eligible in v1)".to_owned(),
             Self::ExtraneousPackage { .. } => "extraneous lockfile entry".to_owned(),
+            Self::DependencyFlags { .. } => "dependency flags npm recomputes".to_owned(),
             Self::UnnormalizedBin { .. } => "unnormalized `bin` in lockfile entry".to_owned(),
             Self::NonWorkspaceLink { .. } => "non-workspace link (not eligible in v1)".to_owned(),
             Self::MissingLinkTarget { .. } => "link to a missing lockfile target".to_owned(),
@@ -2989,6 +3058,7 @@ fn evaluate_dir_in<S: ReasonSink>(
         Some(cwd),
         sink,
         &mut lookup,
+        resolved.is_some(),
     ) {
         Ok(mut plan) => {
             // Arborist saves a lockfile it resolved itself.
@@ -3062,10 +3132,53 @@ fn evaluate_dir_in<S: ReasonSink>(
             Eligibility::Ineligible(
                 IneligibleReason::ManifestOutOfSync { .. }
                     | IneligibleReason::WorkspaceOutOfSync { .. }
+                    | IneligibleReason::DependencyFlags { .. }
             )
         );
+    // `npm ci` resolves its lockfile too, before it empties `node_modules`: `buildIdealTree`
+    // resolves the problem edges again (asking the registry) and recomputes the dependency flags,
+    // and `validateLockfile` rejects a tree that no longer matches the lockfile. The Fast-Path
+    // then installs the tree npm accepted. Only a lockfile that passes every other check, with
+    // what `buildIdealTree` changes taken as done, goes that way: anything else would stop the
+    // post-resolve run as well.
+    if resolved.is_none()
+        && InstallCommand::parse(&command) == Some(InstallCommand::Ci)
+        && matches!(
+            decision,
+            Eligibility::Ineligible(
+                IneligibleReason::ManifestOutOfSync { .. }
+                    | IneligibleReason::DependencyFlags { .. }
+            )
+        )
+    {
+        let mut recheck = CliArgv {
+            args: &argv_refs,
+            command_at: args.command_at,
+            nopt: args.nopt,
+            normalized: None,
+        };
+        resolvable = evaluate_inner(
+            &command,
+            &mut recheck,
+            &config,
+            &config.platform,
+            &lockfile,
+            Some(&lock_raw),
+            dirs.resolved_key_orders.as_deref(),
+            &manifests,
+            Some(cwd),
+            &mut FirstReason,
+            &mut lookup,
+            true,
+        )
+        .is_ok();
+    }
     let mut unresolvable_because = None;
-    if resolvable && let Some(why) = in_place_blocker(cwd, &lockfile) {
+    // npm empties `node_modules` before `npm ci` installs, so only `npm install` updates in place.
+    if resolvable
+        && InstallCommand::parse(&command) == Some(InstallCommand::Install)
+        && let Some(why) = in_place_blocker(cwd, &lockfile)
+    {
         resolvable = false;
         unresolvable_because = Some(why);
     }
@@ -3169,6 +3282,7 @@ pub(crate) fn evaluate_lockfile_raw(
         Some(cwd),
         &mut FirstReason,
         &mut lookup,
+        dirs.resolved_lockfile.is_some(),
     )
 }
 
@@ -3435,6 +3549,7 @@ fn evaluate_inner<S: ReasonSink>(
     cwd: Option<&Path>,
     sink: &mut S,
     lookup: &mut dyn IntegrityLookup,
+    resolved_by_npm: bool,
 ) -> Result<Plan, IneligibleReason> {
     // 1. Eligible command check (`lib/utils/cmd-list.js#L81-L146`). When collecting every reason,
     //    keep checking the project as if the command were `ci`.
@@ -3534,7 +3649,7 @@ fn evaluate_inner<S: ReasonSink>(
     } else {
         crate::overrides::WorkspaceOverrideMode::Conservative
     };
-    sink.check(
+    let overridden = sink.check(
         crate::overrides::verify_root_overrides(
             packages,
             &lockfile.package_order,
@@ -3547,7 +3662,7 @@ fn evaluate_inner<S: ReasonSink>(
                 workspace_mode,
             },
         ),
-        || (),
+        crate::overrides::OverriddenEdges::new,
     )?;
 
     // 6c. Lockfile entries marked `extraneous` (see `crate::extraneous`). `npm install`, and
@@ -3617,8 +3732,65 @@ fn evaluate_inner<S: ReasonSink>(
         verify_legacy_peer_deps_flags(sink, packages, &workspace_paths)?;
     }
 
-    // 7. Build lockfile edge graph for optionalSet pruning and incoming spec checks.
+    // 7. Build lockfile edge graph for flags, optionalSet pruning and incoming spec checks. The
+    // flags 6e may recompute don't change its edges.
     let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps);
+
+    // 6e. What `buildIdealTree` changes in the loaded lockfile (see `crate::ideal_tree`): it
+    // resolves the problem edges of the root, the workspaces and the link targets they reach again,
+    // which depends on the registry, and it recomputes every dependency flag. A tree Arborist
+    // resolved itself already has both.
+    let mut flagged_lockfile: Option<Lockfile<'_>> = None;
+    let mut recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags> = BTreeMap::new();
+    if !resolved_by_npm {
+        let mut trusts_peer_optional =
+            || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
+        if let Some(edge) = crate::ideal_tree::first_problem_edge(
+            packages,
+            &workspace_paths,
+            effective.legacy_peer_deps,
+            &overridden,
+            &mut trusts_peer_optional,
+        ) {
+            sink.report(IneligibleReason::ManifestOutOfSync {
+                path: edge.from,
+                detail: format!(
+                    "dependency `{}` (`{}`): {}",
+                    edge.name, edge.spec, edge.detail
+                ),
+            })?;
+        }
+        if !effective.legacy_peer_deps {
+            let changed = recompute_dep_flags(
+                sink,
+                packages,
+                &graph.raw_edges,
+                &workspace_paths,
+                config,
+                cmd,
+            )?;
+            if !changed.is_empty() {
+                flagged_lockfile = Some(with_dep_flags(lockfile, packages, &changed));
+                recomputed_flags = changed
+                    .into_iter()
+                    .map(|(loc, flags)| (loc.to_owned(), flags))
+                    .collect();
+            }
+        }
+    }
+    let (lockfile, packages, root_lock) = match flagged_lockfile.as_ref() {
+        None => (lockfile, packages, root_lock),
+        Some(flagged) => {
+            let flagged_packages = flagged
+                .packages
+                .as_ref()
+                .ok_or(IneligibleReason::MissingPackagesMap)?;
+            let flagged_root = flagged_packages
+                .get("")
+                .ok_or(IneligibleReason::MissingRootEntry)?;
+            (flagged, flagged_packages, flagged_root)
+        }
+    };
 
     // 8. Platform and engine filtering for optional packages and optionalSet propagation
     // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L192-L229`,
@@ -3861,6 +4033,92 @@ fn evaluate_inner<S: ReasonSink>(
         })
         .collect();
     let mut registry_urls = RegistryUrls::new(&effective);
+    let mut non_ws_link_outcomes: BTreeMap<&str, Result<ValidNonWsLink, IneligibleReason>> =
+        BTreeMap::new();
+    let mut handled_non_ws_link_targets: BTreeSet<&str> = BTreeSet::new();
+    let mut omitted_link_errors: BTreeMap<&str, IneligibleReason> = BTreeMap::new();
+    // Links whose target passed the typed checks, for the lockfile metadata check below:
+    // `(link, target, omitted)`.
+    let mut meta_checks: Vec<(&str, String, bool)> = Vec::new();
+    for (loc, entry) in packages {
+        let loc_str = loc.as_ref();
+        if !entry.link
+            || loc_str.is_empty()
+            || workspace_paths.contains(loc_str)
+            || inert.contains(loc_str)
+            || unsupported_bundled.contains_key(loc_str)
+        {
+            continue;
+        }
+        let Some(target_raw) = entry.resolved.as_deref() else {
+            continue;
+        };
+        if validate_contained_relpath(target_raw, loc_str).is_err() {
+            continue;
+        }
+        let target = normalize_relpath(target_raw);
+        if workspace_paths.contains(target.as_str()) {
+            continue;
+        }
+        let Some((target_key, target_entry)) = packages.get_key_value(target.as_str()) else {
+            continue;
+        };
+        // Arborist links inherit `dev` / `optional` / `peer` / `devOptional` from `link.target`
+        // (`workspaces/arborist/lib/arborist/load-virtual.js#L272-L276`), so resolve omission on
+        // the target entry instead of the link metadata alone.
+        if should_omit(target_entry, &effective.omit) {
+            match check_omitted_link_target_sync(loc_str, &target, target_entry, cwd) {
+                Ok(()) => meta_checks.push((loc_str, target, true)),
+                Err(reason) => {
+                    omitted_link_errors.insert(loc_str, reason);
+                }
+            }
+            continue;
+        }
+        handled_non_ws_link_targets.insert(target_key.as_ref());
+        let outcome = validate_non_workspace_link(
+            loc_str,
+            &target,
+            target_entry,
+            packages,
+            &workspace_paths,
+            &inert,
+            &effective,
+            &graph,
+            platform,
+            host_libc,
+            opt_os,
+            opt_cpu,
+            opt_libc,
+            check_required_engines,
+            &mut engine_eval,
+            cwd,
+        );
+        if outcome.is_ok() {
+            meta_checks.push((loc_str, target.clone(), false));
+        }
+        non_ws_link_outcomes.insert(loc_str, outcome);
+    }
+    // Arborist reloads the `package.json` of every link target outside `node_modules` and writes
+    // `Shrinkwrap.metaFromNode` of it into the Hidden Lockfile, and `npm install` into
+    // `package-lock.json` too, so any drift in that projection (`license`, `funding`, `engines`,
+    // `hasInstallScript`, ...) must fall back before Fast-Path keeps the stale lockfile entry.
+    // Read the raw entries in one pass, only when such links exist.
+    if !meta_checks.is_empty() {
+        let wanted: BTreeSet<&str> = meta_checks.iter().map(|(_, t, _)| t.as_str()).collect();
+        let lock_entries = lockfile_raw.and_then(|raw| raw_lockfile_entries(raw, &wanted));
+        for (loc_str, target, omitted) in &meta_checks {
+            let lock_entry = lock_entries.as_ref().and_then(|m| m.get(target.as_str()));
+            if let Err(reason) = check_link_target_lock_meta(loc_str, target, lock_entry, cwd) {
+                if *omitted {
+                    omitted_link_errors.insert(loc_str, reason);
+                } else {
+                    non_ws_link_outcomes.insert(loc_str, Err(reason));
+                }
+            }
+        }
+    }
+    let mut link_target_bins: BTreeSet<String> = BTreeSet::new();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if loc_str.is_empty() || workspace_paths.contains(loc_str) {
@@ -3871,11 +4129,23 @@ fn evaluate_inner<S: ReasonSink>(
             continue;
         }
 
-        // Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`shouldOmit`).
-        if should_omit(entry, &effective.omit) {
+        let link_target_entry = resolved_link_target(entry, packages);
+        let omit_entry = link_target_entry.unwrap_or(entry);
+
+        // Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`shouldOmit`) and
+        // `load-virtual.js#L272-L276` (links inherit `target` dependency flags).
+        if should_omit(omit_entry, &effective.omit) {
+            if let Some(reason) = omitted_link_errors.remove(loc_str) {
+                sink.report(reason)?;
+                continue;
+            }
             // npm 10's `#checkEngineAndPlatform` checks non-optional omitted dependencies too
             // (`npm/cli@v10.9.4` `build-ideal-tree.js#L193-L213`).
-            if check_required_engines && !skips_omitted_engines && !entry.optional && !entry.link {
+            if check_required_engines
+                && !skips_omitted_engines
+                && !omit_entry.optional
+                && !entry.link
+            {
                 match engine_eval.check(entry.engines.as_ref()) {
                     EngineCheck::Pass => {}
                     EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
@@ -3917,10 +4187,40 @@ fn evaluate_inner<S: ReasonSink>(
             };
 
             if !workspace_paths.contains(target.as_str()) {
-                sink.report(IneligibleReason::NonWorkspaceLink {
-                    path: loc_str.to_owned(),
-                    target,
-                })?;
+                match non_ws_link_outcomes.get(loc_str) {
+                    Some(Ok(valid)) => {
+                        if valid.has_manifest_bin {
+                            link_target_bins.insert(target.clone());
+                        }
+                        let derived_name = name_from_folder(loc_str).unwrap_or_default();
+                        nodes.push(PlannedNode {
+                            path: loc_str.to_owned(),
+                            name: derived_name,
+                            version: target_entry.version.as_deref().map(str::to_owned),
+                            kind: PlannedNodeKind::Link {
+                                link_target: target,
+                            },
+                            mutable: false,
+                            in_bundle: false,
+                            has_bundle_dependencies: false,
+                            optional: target_entry.optional,
+                            dev: target_entry.dev,
+                            peer: target_entry.peer,
+                            dev_optional: target_entry.dev_optional,
+                            optional_set: Vec::new(),
+                            bins: valid.bins.clone(),
+                        });
+                    }
+                    Some(Err(reason)) => {
+                        sink.report(reason.clone())?;
+                    }
+                    None => {
+                        sink.report(IneligibleReason::NonWorkspaceLink {
+                            path: loc_str.to_owned(),
+                            target,
+                        })?;
+                    }
+                }
                 continue;
             }
 
@@ -3952,18 +4252,22 @@ fn evaluate_inner<S: ReasonSink>(
                 mutable: false,
                 in_bundle: false,
                 has_bundle_dependencies: false,
-                optional: entry.optional,
-                dev: entry.dev,
-                peer: entry.peer,
-                dev_optional: entry.dev_optional,
+                optional: target_entry.optional,
+                dev: target_entry.dev,
+                peer: target_entry.peer,
+                dev_optional: target_entry.dev_optional,
                 optional_set: Vec::new(),
                 bins,
             });
             continue;
         }
 
-        // Non-link, non-root, non-workspace entries must live inside a `node_modules` directory.
+        // Non-link, non-root, non-workspace entries must live inside a `node_modules` directory,
+        // unless a validated/reported non-workspace `file:` link points to them.
         if !is_inside_node_modules(loc_str) {
+            if handled_non_ws_link_targets.contains(loc_str) {
+                continue;
+            }
             sink.report(IneligibleReason::InvalidLocation {
                 path: loc_str.to_owned(),
                 detail: "non-workspace package entry is outside `node_modules`".to_owned(),
@@ -4134,7 +4438,14 @@ fn evaluate_inner<S: ReasonSink>(
             continue;
         }
 
-        // Validate `resolved` is a registry tarball URL (not git, file tarball, or remote URL).
+        // Validate SHA-512 SRI integrity (`crates/npm-reflink-core/src/store.rs#L48-L53`). An
+        // entry without one, or with only `sha1-`, gets its SHA-512 from a local source when the
+        // entry is otherwise a registry package (`crate::integrity_lookup`).
+        let lock_integrity = entry.integrity.as_deref().filter(|s| !s.is_empty());
+        let has_sha512_integrity = lock_integrity.is_some_and(|raw| Integrity::parse(raw).is_ok());
+
+        // Validate `resolved` is a registry tarball URL (not git, file tarball, or arbitrary remote
+        // URL) or an `https://` remote tarball with a SHA-512 integrity allowed by `allow-remote`.
         // Without `resolved`, npm extracts `<name>@<version>` from the registry for the package's
         // scope (`workspaces/arborist/lib/arborist/reify.js` `#extractOrLink`) and leaves the
         // lockfile and the Hidden Lockfile without it.
@@ -4145,8 +4456,11 @@ fn evaluate_inner<S: ReasonSink>(
                     loc_str,
                     pkg_name,
                     resolved,
+                    has_sha512_integrity,
                     &effective,
                     &mut registry_urls,
+                    &workspace_paths,
+                    graph.edges_in.get(loc_str),
                     graph.incoming_specs.get(loc_str),
                 ) {
                     Ok(fetch) => {
@@ -4172,17 +4486,13 @@ fn evaluate_inner<S: ReasonSink>(
                 }
             },
         };
-
-        // Validate SHA-512 SRI integrity (`crates/npm-reflink-core/src/store.rs#L48-L53`). An
-        // entry without one, or with only `sha1-`, gets its SHA-512 from a local source when the
-        // entry is otherwise a registry package (`crate::integrity_lookup`).
-        let lock_integrity = entry.integrity.as_deref().filter(|s| !s.is_empty());
         // With the prefetch on, an entry the hook can fetch exactly as Arborist would (the same
         // conditions as `prefetch` below) is fetched on a miss that a fetch supplies
         // (`IntegrityLookup::fetches_miss`) instead of making the install ineligible.
         let fetch_on_miss = match (resolved, registry_fetch) {
             (Ok(Some(url)), Some(fetch))
                 if !blocked
+                    && !fetch.is_remote_tarball
                     && fetch.spec_is_resolved
                     && configured_registry(pkg_name, &effective)
                         == configured_registry(&folder_name, &effective) =>
@@ -4317,13 +4627,15 @@ fn evaluate_inner<S: ReasonSink>(
             && fetch.spec_is_resolved
             && derived.is_none()
             && resolved.is_some()
-            && configured_registry(pkg_name, &effective)
-                == configured_registry(&folder_name, &effective)
+            && (fetch.is_remote_tarball
+                || configured_registry(pkg_name, &effective)
+                    == configured_registry(&folder_name, &effective))
         {
             prefetch.insert(
                 loc_str.to_owned(),
                 PrefetchSpec {
                     allow_remote_all: fetch.allow_remote_all,
+                    is_root: fetch.is_root,
                 },
             );
         }
@@ -4619,6 +4931,27 @@ fn evaluate_inner<S: ReasonSink>(
         }
     }
 
+    // 9c. The `EBADENGINE` warnings npm logs without `engine-strict`. With `engine-strict` any
+    // mismatch above already fell back, since npm fails instead.
+    let engine_warnings = if effective.engine_strict {
+        Vec::new()
+    } else {
+        collect_engine_warnings(
+            &EngineWarningScan {
+                order: &lockfile.package_order,
+                packages,
+                workspace_paths: &workspace_paths,
+                manifests,
+                omitted: &omitted,
+                root_has_dev_engines: supports_dev_engines,
+                lockfile_raw,
+                cwd,
+            },
+            config,
+            &mut engine_eval,
+        )
+    };
+
     let has_extraneous_prune = !pruned_set.is_empty();
     let needs_format = cmd == InstallCommand::Install
         && effective.save != Some(false)
@@ -4688,6 +5021,7 @@ fn evaluate_inner<S: ReasonSink>(
         omitted,
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
         deprecations,
+        engine_warnings,
         lockfile_save: saves.fresh,
         noop_lockfile_save: saves.noop,
         has_unnormalized_bins,
@@ -4695,6 +5029,8 @@ fn evaluate_inner<S: ReasonSink>(
         raw_bin_diff_checks: raw_bin_diff_checks.into_boxed_slice(),
         orphaned_extraneous,
         materialize_bin_edits,
+        link_target_bins,
+        recomputed_flags,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(
@@ -5427,6 +5763,7 @@ struct EffectiveConfig {
     timing: bool,
     script_shell: Option<String>,
     npm_umask: Umask,
+    allow_directory: Option<AllowSourceMode>,
     allow_remote: Option<AllowSourceMode>,
     allow_git: Option<AllowSourceMode>,
     registry: String,
@@ -5724,16 +6061,10 @@ fn flatten_config_in<S: ReasonSink>(
     // is retained for registry tarballs, which it exempts only when `#isRegistryResolvedTarball`
     // holds (`reify.js#L971-L987`). Resolve every key across all layers so invalid values still
     // fall back to npm.
-    for (key, getter) in [
-        (
-            "allow-directory",
-            (|l: &ConfigLayer| l.allow_directory.as_ref())
-                as fn(&ConfigLayer) -> Option<&ConfigValue<AllowSourceMode>>,
-        ),
-        ("allow-file", |l: &ConfigLayer| l.allow_file.as_ref()),
-    ] {
-        let _ = resolve_optional_value_in(sink, &layers, key, getter)?;
-    }
+    let allow_directory = resolve_optional_value_in(sink, &layers, "allow-directory", |l| {
+        l.allow_directory.as_ref()
+    })?;
+    let _ = resolve_optional_value_in(sink, &layers, "allow-file", |l| l.allow_file.as_ref())?;
     let allow_git =
         resolve_optional_value_in(sink, &layers, "allow-git", |l| l.allow_git.as_ref())?;
     let allow_remote =
@@ -5881,6 +6212,7 @@ fn flatten_config_in<S: ReasonSink>(
         timing,
         script_shell,
         npm_umask,
+        allow_directory,
         allow_remote,
         allow_git,
         registry,
@@ -7392,13 +7724,27 @@ fn resolve_enclosing_bundler<'a>(
 // Dependency Graph, Optional-Set Pruning, Omit & Platform Checks
 // ============================================================================
 
-struct LockfileGraph<'a> {
+pub(crate) struct LockfileGraph<'a> {
     edges_out: BTreeMap<&'a str, Vec<(&'a str, bool)>>,
     edges_in: BTreeMap<&'a str, Vec<(&'a str, bool)>>,
     incoming_specs: BTreeMap<&'a str, Vec<&'a str>>,
+    /// The resolved edges out of each entry, in `packages` order and by name; empty for a link.
+    pub(crate) raw_edges: Vec<Vec<RawEdge<'a>>>,
 }
 
-fn build_lockfile_graph<'a>(
+/// An edge out of a non-link entry, with its type after later dependency types replace earlier
+/// ones (`node.js` `#loadDeps`), and the index (in `packages` order) of the entry it resolves to:
+/// a link stays a link, unlike in [`LockfileGraph::edges_out`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawEdge<'a> {
+    pub name: &'a str,
+    pub to: usize,
+    pub dev: bool,
+    pub optional: bool,
+    pub peer: bool,
+}
+
+pub(crate) fn build_lockfile_graph<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
@@ -7411,13 +7757,14 @@ fn build_lockfile_graph<'a>(
     let mut outs: Vec<Vec<(&'a str, bool)>> = vec![Vec::new(); locs.len()];
     let mut ins: Vec<Vec<(&'a str, bool)>> = vec![Vec::new(); locs.len()];
     let mut specs: Vec<Vec<&'a str>> = vec![Vec::new(); locs.len()];
+    let mut raw_edges: Vec<Vec<RawEdge<'a>>> = vec![Vec::new(); locs.len()];
     let mut candidate = String::new();
 
     for (i, (&loc_str, entry)) in locs.iter().zip(&entries).enumerate() {
         if entry.link {
             continue;
         }
-        let is_top = loc_str.is_empty() || workspace_paths.contains(loc_str);
+        let is_top = is_top_node(loc_str, workspace_paths);
 
         for (dep_name, (spec, is_optional)) in edge_specs(entry, is_top, legacy_peer_deps) {
             // `resolve_dep_location`: the nearest entry named `dep_name`, or a link's target.
@@ -7425,6 +7772,19 @@ fn build_lockfile_graph<'a>(
             else {
                 continue;
             };
+            let dev = is_top && entry.dev_dependencies.contains_key(dep_name);
+            let peer = !legacy_peer_deps
+                && !dev
+                && entry.peer_dependencies.contains_key(dep_name)
+                && !entry.dependencies.contains_key(dep_name)
+                && !entry.optional_dependencies.contains_key(dep_name);
+            raw_edges[i].push(RawEdge {
+                name: dep_name,
+                to: found,
+                dev,
+                optional: is_optional,
+                peer,
+            });
             let target = resolve_link_target_index(&locs, entries[found]).unwrap_or(found);
             outs[i].push((locs[target], is_optional));
             ins[target].push((loc_str, is_optional));
@@ -7436,6 +7796,7 @@ fn build_lockfile_graph<'a>(
         edges_out: by_location(&locs, outs),
         edges_in: by_location(&locs, ins),
         incoming_specs: by_location(&locs, specs),
+        raw_edges,
     }
 }
 
@@ -7460,8 +7821,15 @@ fn resolve_link_target_index(locs: &[&str], entry: &LockfilePackage<'_>) -> Opti
         .ok()
 }
 
+/// Whether Arborist loads the `devDependencies` of the node at `loc` (`node.isTop`): the root, a
+/// workspace, or any other link target outside `node_modules`, which `loadVirtual` gives no
+/// parent. Registry packages always sit in `node_modules`, so their `devDependencies` never count.
+pub(crate) fn is_top_node(loc: &str, workspace_paths: &BTreeSet<String>) -> bool {
+    loc.is_empty() || workspace_paths.contains(loc) || !is_inside_node_modules(loc)
+}
+
 /// Computes a node's edges out as `name -> (spec, optional)` (`node.js#L894-L947`): later
-/// dependency types replace earlier ones, only top nodes (the root and workspaces) load
+/// dependency types replace earlier ones, only top nodes ([`is_top_node`]) load
 /// `devDependencies`, and `legacy_peer_deps` omits `peerDependencies` (`node.js#L911`).
 pub(crate) fn edge_specs<'a>(
     entry: &'a LockfilePackage<'a>,
@@ -7647,9 +8015,9 @@ fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
         }
 
         // Collect outgoing non-peer edges in Arborist's priority order (`node.js#L926-L951`):
-        // `workspace` (never overwritten) -> `prod` -> `optional` -> `dev` (root & workspaces).
+        // `workspace` (never overwritten) -> `prod` -> `optional` -> `dev` (top nodes).
         let node_edges = edges[i].get_or_insert_with(|| {
-            let is_top = loc.is_empty() || workspace_paths.contains(loc);
+            let is_top = is_top_node(loc, workspace_paths);
             let mut edges_out: BTreeMap<&'a str, (bool, bool, usize)> = BTreeMap::new();
             if loc.is_empty() {
                 for (&ws_name, &link) in &workspace_links {
@@ -7745,6 +8113,166 @@ fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
     }
 
     Ok(())
+}
+
+/// The entries whose `dev`, `optional`, `devOptional` or `peer` flag differs from what npm's
+/// `calcDepFlags` computes when `buildIdealTree` loads the lockfile (`load-virtual.js`
+/// `#loadFromShrinkwrap`), with the flags npm computes. `npm install` always recomputes them, and
+/// `npm ci` does since npm 11.11.1 (see [`NpmConfig::ci_prunes_extraneous`]); an older `npm ci`
+/// keeps the lockfile's flags. Reports the entries npm prunes as extraneous although the lockfile
+/// doesn't mark them, and the flags the Fast-Path Install can't reproduce: on an npm whose version
+/// is unknown, under `npm install`, which saves them in `package-lock.json` (the post-resolve
+/// Fast-Path takes that install), and when two links share a changed target (npm 11 assigns a
+/// link's flags to its target, npm 12 clears them). Reads npm's files only once something differs.
+fn recompute_dep_flags<'a, S: ReasonSink>(
+    sink: &mut S,
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    raw_edges: &[Vec<RawEdge<'_>>],
+    workspace_paths: &BTreeSet<String>,
+    config: &NpmConfig,
+    cmd: InstallCommand,
+) -> Result<BTreeMap<&'a str, crate::ideal_tree::DepFlags>, IneligibleReason> {
+    use crate::{
+        extraneous::PeerOptionalRule,
+        ideal_tree::{DepFlags, calc_dep_flags, shared_link_targets},
+    };
+
+    // Flags other than `extraneous` come out the same under either rule, and an optional peer
+    // keeps a superset of entries `extraneous` under `Ignored`.
+    let computed = calc_dep_flags(
+        packages,
+        raw_edges,
+        workspace_paths,
+        PeerOptionalRule::Ignored,
+    );
+    let compared = || {
+        packages
+            .iter()
+            .zip(&computed)
+            .enumerate()
+            .filter_map(|(i, ((loc, entry), &flags))| {
+                let loc = loc.as_ref();
+                // npm records no flags on a link, and loads a bundled entry's flags with its
+                // bundle.
+                (!loc.is_empty() && !entry.link && !entry.in_bundle)
+                    .then_some((i, loc, entry, flags))
+            })
+    };
+    if compared()
+        .all(|(_, _, entry, flags)| !flags.extraneous && flags == DepFlags::of_entry(entry))
+    {
+        return Ok(BTreeMap::new());
+    }
+    let recomputes = match cmd {
+        InstallCommand::Install => Some(true),
+        InstallCommand::Ci => config.ci_prunes_extraneous(),
+    };
+    if recomputes == Some(false) {
+        return Ok(BTreeMap::new());
+    }
+
+    let rules = config.peer_optional_rules();
+    let counted = (!rules.contains(&PeerOptionalRule::Ignored)).then(|| {
+        calc_dep_flags(
+            packages,
+            raw_edges,
+            workspace_paths,
+            PeerOptionalRule::Counts,
+        )
+    });
+    let mut changed: BTreeMap<&'a str, DepFlags> = BTreeMap::new();
+    for (i, loc, entry, flags) in compared() {
+        let extraneous = counted
+            .as_ref()
+            .map_or(flags.extraneous, |run| run[i].extraneous);
+        if extraneous {
+            sink.report(IneligibleReason::ExtraneousPackage {
+                path: loc.to_owned(),
+                detail: "nothing depends on this entry, so npm prunes it although the lockfile \
+                         doesn't mark it extraneous"
+                    .to_owned(),
+            })?;
+            continue;
+        }
+        let flags = DepFlags {
+            extraneous: false,
+            ..flags
+        };
+        if flags != DepFlags::of_entry(entry) {
+            changed.insert(loc, flags);
+        }
+    }
+    let Some((&loc, &computed)) = changed.iter().next() else {
+        return Ok(changed);
+    };
+    let show = |f: DepFlags| {
+        let set: Vec<&str> = [
+            (f.dev, "dev"),
+            (f.optional, "optional"),
+            (f.dev_optional && !f.dev && !f.optional, "devOptional"),
+            (f.peer, "peer"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        if set.is_empty() {
+            "no flags".to_owned()
+        } else {
+            format!("`{}`", set.join("`, `"))
+        }
+    };
+    let what = format!(
+        "npm computes {} where the lockfile records {}",
+        show(computed),
+        show(DepFlags::of_entry(&packages[loc]))
+    );
+    let shared = shared_link_targets(packages);
+    let blocker = if recomputes.is_none() {
+        Some(
+            "npm's version is unknown: `npm ci` keeps the lockfile's flags before npm 11.11.1 \
+             and recomputes them since",
+        )
+    } else if cmd == InstallCommand::Install {
+        Some("`npm install` saves `package-lock.json` with them")
+    } else if changed.keys().any(|loc| shared.contains(loc)) {
+        Some("more than one link points at a changed entry")
+    } else {
+        None
+    };
+    if let Some(blocker) = blocker {
+        sink.report(IneligibleReason::DependencyFlags {
+            path: loc.to_owned(),
+            detail: format!("{what}, and {blocker}"),
+        })?;
+        return Ok(BTreeMap::new());
+    }
+    Ok(changed)
+}
+
+/// `lockfile` with the dependency flags of the entries in `flags` replaced.
+fn with_dep_flags<'a>(
+    lockfile: &Lockfile<'a>,
+    packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    flags: &BTreeMap<&str, crate::ideal_tree::DepFlags>,
+) -> Lockfile<'a> {
+    Lockfile {
+        name: lockfile.name.clone(),
+        version: lockfile.version.clone(),
+        lockfile_version: lockfile.lockfile_version,
+        packages: Some(
+            packages
+                .iter()
+                .map(|(loc, entry)| {
+                    let mut entry = entry.clone();
+                    if let Some(f) = flags.get(loc.as_ref()) {
+                        f.apply(&mut entry);
+                    }
+                    (loc.clone(), entry)
+                })
+                .collect(),
+        ),
+        package_order: lockfile.package_order.clone(),
+    }
 }
 
 /// [`resolve_raw_dep_location`] over `locs`, the sorted lockfile locations, returning the index of
@@ -8225,15 +8753,27 @@ fn check_platform_entry(
     cpu: &str,
     libc: Option<&str>,
 ) -> bool {
-    let os_ok = entry
-        .os
-        .as_ref()
-        .is_none_or(|list| check_platform_list(os, list));
-    let cpu_ok = entry
-        .cpu
-        .as_ref()
-        .is_none_or(|list| check_platform_list(cpu, list));
-    let libc_ok = match &entry.libc {
+    check_platform_fields(
+        entry.os.as_ref(),
+        entry.cpu.as_ref(),
+        entry.libc.as_ref(),
+        os,
+        cpu,
+        libc,
+    )
+}
+
+fn check_platform_fields(
+    os_list: Option<&StringOrList<'_>>,
+    cpu_list: Option<&StringOrList<'_>>,
+    libc_list: Option<&StringOrList<'_>>,
+    os: &str,
+    cpu: &str,
+    libc: Option<&str>,
+) -> bool {
+    let os_ok = os_list.is_none_or(|list| check_platform_list(os, list));
+    let cpu_ok = cpu_list.is_none_or(|list| check_platform_list(cpu, list));
+    let libc_ok = match libc_list {
         None => true,
         // Mirrors `npm-install-checks/lib/index.js#L37-L39`: if `target.libc` is set and the
         // environment has no libc (e.g. macOS/Windows), `libcOk` is always `false`.
@@ -8266,6 +8806,213 @@ fn check_platform_list(value: &str, list: &StringOrList<'_>) -> bool {
 // ============================================================================
 // Engine & devEngines Checks
 // ============================================================================
+
+/// What [`collect_engine_warnings`] reads: the planned (pruned) lockfile and the project.
+struct EngineWarningScan<'s, 'a, 'm> {
+    /// Lockfile keys in `Object.entries` order, the order `loadVirtual` adds nodes.
+    order: &'s [Cow<'a, str>],
+    packages: &'s BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &'s BTreeSet<String>,
+    manifests: &'s ProjectManifests<'m>,
+    /// Locations left out by `omit`.
+    omitted: &'s BTreeSet<String>,
+    /// The root declares `devEngines` and this npm checks them in place of root `engines`.
+    root_has_dev_engines: bool,
+    lockfile_raw: Option<&'s str>,
+    cwd: Option<&'s Path>,
+}
+
+/// Where a warning's `engines` came from, to read them again in source key order.
+enum EnginesSource<'s> {
+    Lock(&'s str),
+    File(PathBuf),
+}
+
+/// The `EBADENGINE` warnings npm logs without `engine-strict`, in its order. Mirrors
+/// `#checkEngineAndPlatform` (`build-ideal-tree.js`), which walks `idealTree.inventory` and runs
+/// `checkEngine(node.package, ...)` on every node that isn't `optional` (nor, since npm 11.1,
+/// omitted), skipping the root's `engines` when it has `devEngines`. `loadVirtual` fills the
+/// inventory with the root, then every non-link lockfile entry in lockfile order, then every link
+/// (`#resolveNodes`, `#resolveLinks`). A link's package is its target's lockfile entry, and the
+/// flags too; a target outside `node_modules` then takes its `package.json` from disk. So a link
+/// to a failing workspace warns twice, as npm does. `_id` is `<name>@<version>`, absent without a
+/// version. Ranges this crate can't evaluate warn nothing, as before.
+fn collect_engine_warnings(
+    scan: &EngineWarningScan<'_, '_, '_>,
+    config: &NpmConfig,
+    engine_eval: &mut EngineEvaluator<'_>,
+) -> Vec<crate::engine_warnings::EngineWarning> {
+    struct Hit<'s> {
+        id: Option<String>,
+        source: Option<EnginesSource<'s>>,
+        sorted_json: String,
+    }
+    fn package_id(name: Option<&str>, version: Option<&str>) -> Option<String> {
+        match (
+            name.filter(|n| !n.is_empty()),
+            version.filter(|v| !v.is_empty()),
+        ) {
+            (Some(name), Some(version)) => Some(format!("{name}@{version}")),
+            _ => None,
+        }
+    }
+    fn lock_id(loc: &str, entry: &LockfilePackage<'_>) -> Option<String> {
+        let folder = name_from_folder(loc);
+        package_id(
+            entry.name.as_deref().or(folder.as_deref()),
+            entry.version.as_deref(),
+        )
+    }
+    let sorted = |engines: Option<&EnginesField<'_>>| {
+        engines
+            .and_then(|e| serde_json::to_string(e).ok())
+            .unwrap_or_default()
+    };
+
+    let mut hits: Vec<Hit<'_>> = Vec::new();
+    let mut skips_omitted: Option<bool> = None;
+    let mut is_omitted = |loc: &str| {
+        scan.omitted.contains(loc)
+            && *skips_omitted.get_or_insert_with(|| config.skips_omitted_engine_checks())
+    };
+
+    let root = &scan.manifests.root;
+    if !scan.root_has_dev_engines
+        && matches!(
+            engine_eval.check(root.engines.as_ref()),
+            EngineCheck::Mismatch(_)
+        )
+    {
+        hits.push(Hit {
+            id: package_id(root.name.as_deref(), root.version.as_deref()),
+            source: scan
+                .cwd
+                .map(|cwd| EnginesSource::File(cwd.join("package.json"))),
+            sorted_json: sorted(root.engines.as_ref()),
+        });
+    }
+
+    let link_targets: BTreeSet<String> = scan
+        .packages
+        .values()
+        .filter(|entry| entry.link)
+        .filter_map(|entry| entry.resolved.as_deref().map(normalize_relpath))
+        .collect();
+    for loc in scan.order {
+        let loc = loc.as_ref();
+        let Some(entry) = scan.packages.get(loc) else {
+            continue;
+        };
+        if loc.is_empty() || entry.link || entry.optional {
+            continue;
+        }
+        // A link target outside `node_modules` has no parent, so `#resolveLinks` reads its
+        // `package.json`, and keeps the lockfile entry when that fails.
+        let disk_manifest;
+        let manifest = if scan.workspace_paths.contains(loc) {
+            scan.manifests.workspaces.get(loc)
+        } else if link_targets.contains(loc) && !is_inside_node_modules(loc) {
+            disk_manifest = scan.cwd.and_then(|cwd| {
+                let path = cwd.join(loc).join("package.json");
+                let raw = fs::read_to_string(&path).ok()?;
+                Manifest::parse_with_path(&raw, &path)
+                    .ok()
+                    .map(Manifest::into_owned)
+            });
+            disk_manifest.as_ref()
+        } else {
+            None
+        };
+        let hit = match manifest {
+            Some(m) => matches!(
+                engine_eval.check(m.engines.as_ref()),
+                EngineCheck::Mismatch(_)
+            )
+            .then(|| Hit {
+                id: package_id(m.name.as_deref(), m.version.as_deref()),
+                source: scan
+                    .cwd
+                    .map(|cwd| EnginesSource::File(cwd.join(loc).join("package.json"))),
+                sorted_json: sorted(m.engines.as_ref()),
+            }),
+            None => matches!(
+                engine_eval.check(entry.engines.as_ref()),
+                EngineCheck::Mismatch(_)
+            )
+            .then(|| Hit {
+                id: lock_id(loc, entry),
+                source: Some(EnginesSource::Lock(loc)),
+                sorted_json: sorted(entry.engines.as_ref()),
+            }),
+        };
+        if let Some(hit) = hit
+            && !is_omitted(loc)
+        {
+            hits.push(hit);
+        }
+    }
+
+    for loc in scan.order {
+        let loc = loc.as_ref();
+        let Some(entry) = scan.packages.get(loc).filter(|e| e.link) else {
+            continue;
+        };
+        let Some((target, target_entry)) = entry.resolved.as_deref().and_then(|resolved| {
+            scan.packages
+                .get_key_value(normalize_relpath(resolved).as_str())
+        }) else {
+            continue;
+        };
+        if target_entry.optional
+            || !matches!(
+                engine_eval.check(target_entry.engines.as_ref()),
+                EngineCheck::Mismatch(_)
+            )
+            || is_omitted(loc)
+        {
+            continue;
+        }
+        hits.push(Hit {
+            id: lock_id(target.as_ref(), target_entry),
+            source: Some(EnginesSource::Lock(target.as_ref())),
+            sorted_json: sorted(target_entry.engines.as_ref()),
+        });
+    }
+    if hits.is_empty() {
+        return Vec::new();
+    }
+
+    let wanted: BTreeSet<&str> = hits
+        .iter()
+        .filter_map(|hit| match hit.source {
+            Some(EnginesSource::Lock(loc)) => Some(loc),
+            _ => None,
+        })
+        .collect();
+    let from_lock = scan
+        .lockfile_raw
+        .map(|raw| crate::engine_warnings::lock_engines_json(raw, &wanted))
+        .unwrap_or_default();
+    let node = engine_eval.node_version().map(|(raw, _)| raw.to_owned());
+    let npm = engine_eval.npm_version().map(|(raw, _)| raw.to_owned());
+    hits.into_iter()
+        .map(|hit| {
+            let ordered = match &hit.source {
+                Some(EnginesSource::Lock(loc)) => from_lock.get(*loc).cloned(),
+                Some(EnginesSource::File(path)) => fs::read_to_string(path)
+                    .ok()
+                    .and_then(|raw| crate::engine_warnings::manifest_engines_json(&raw)),
+                None => None,
+            };
+            crate::engine_warnings::EngineWarning {
+                id: hit.id,
+                required_json: ordered.unwrap_or(hit.sorted_json),
+                node: node.clone(),
+                npm: npm.clone(),
+            }
+        })
+        .collect()
+}
 
 enum EngineCheck {
     Pass,
@@ -8661,24 +9408,605 @@ fn check_dev_engines_in<S: ReasonSink>(
 // Registry URL & Path Containment Validation
 // ============================================================================
 
+/// Verified metadata for an eligible non-workspace `file:` directory link.
+struct ValidNonWsLink {
+    bins: BTreeMap<String, String>,
+    has_manifest_bin: bool,
+}
+
+fn resolved_link_target<'a>(
+    entry: &LockfilePackage<'_>,
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+) -> Option<&'a LockfilePackage<'a>> {
+    if !entry.link {
+        return None;
+    }
+    let target = normalize_relpath(entry.resolved.as_deref()?);
+    packages.get(target.as_str())
+}
+
+fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
+    if spec_rel.is_empty() || spec_rel.starts_with('/') || spec_rel.contains('\\') {
+        return None;
+    }
+    if spec_rel.as_bytes().get(1).is_some_and(|b| *b == b':')
+        && spec_rel.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return None;
+    }
+    let mut segs: Vec<&str> = if from.is_empty() {
+        Vec::new()
+    } else {
+        from.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in spec_rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop()?;
+            }
+            other => segs.push(other),
+        }
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(segs.join("/"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_non_workspace_link<'e>(
+    loc_str: &str,
+    target: &str,
+    target_entry: &LockfilePackage<'_>,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    workspace_paths: &BTreeSet<String>,
+    inert: &BTreeSet<&str>,
+    effective: &EffectiveConfig,
+    graph: &LockfileGraph<'_>,
+    platform: &Platform,
+    host_libc: Option<&str>,
+    opt_os: &str,
+    opt_cpu: &str,
+    opt_libc: Option<&str>,
+    check_required_engines: bool,
+    engine_eval: &mut EngineEvaluator<'e>,
+    cwd: Option<&Path>,
+) -> Result<ValidNonWsLink, IneligibleReason> {
+    let reject = || IneligibleReason::NonWorkspaceLink {
+        path: loc_str.to_owned(),
+        target: target.to_owned(),
+    };
+
+    if !is_inside_node_modules(loc_str)
+        || effective.install_strategy == InstallStrategy::Linked
+        || target.is_empty()
+        || target.split('/').any(|seg| seg == "..")
+        || target_entry.link
+        || target_entry.extraneous
+        || inert.contains(target)
+    {
+        return Err(reject());
+    }
+
+    // Fall back when the lockfile lists dependencies inside the target's own `node_modules`.
+    let nm_prefix = format!("{target}/node_modules/");
+    let has_own_nm = packages
+        .range::<str, _>((
+            std::ops::Bound::Included(nm_prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(&nm_prefix));
+    if has_own_nm {
+        return Err(reject());
+    }
+
+    if let Some(mode @ (AllowSourceMode::None | AllowSourceMode::Root)) = effective.allow_directory
+    {
+        let root_allowed = match mode {
+            AllowSourceMode::None => false,
+            AllowSourceMode::Root => {
+                let edges = graph.edges_in.get(target);
+                let specs = graph.incoming_specs.get(target);
+                let has_root_edge = edges.is_some_and(|list| {
+                    list.iter()
+                        .any(|(from, _)| from.is_empty() || workspace_paths.contains(*from))
+                });
+                let non_root_dir_edge = edges.zip(specs).is_some_and(|(e_list, s_list)| {
+                    e_list.iter().zip(s_list).any(|((from, _), spec)| {
+                        is_file_spec(spec) && !from.is_empty() && !workspace_paths.contains(*from)
+                    })
+                });
+                has_root_edge && !non_root_dir_edge
+            }
+            AllowSourceMode::All => true,
+        };
+        if !root_allowed {
+            return Err(IneligibleReason::UnsupportedConfigOption {
+                key: "allow-directory".to_owned(),
+                value: mode.as_str().to_owned(),
+                detail: format!("npm refuses the directory link `{loc_str}` -> `{target}`"),
+                path: Some(loc_str.to_owned()),
+            });
+        }
+    }
+
+    let Some(cwd) = cwd else {
+        return Err(reject());
+    };
+    let Ok(canon_root) = std::fs::canonicalize(cwd) else {
+        return Err(reject());
+    };
+    let mut cur = cwd.to_path_buf();
+    for seg in target.split('/') {
+        cur.push(seg);
+        let Ok(canon_seg) = std::fs::canonicalize(&cur) else {
+            return Err(reject());
+        };
+        if !canon_seg.starts_with(&canon_root) {
+            return Err(reject());
+        }
+    }
+    let Ok(canon_target) = std::fs::canonicalize(&cur) else {
+        return Err(reject());
+    };
+    let Ok(target_meta) = std::fs::metadata(&cur) else {
+        return Err(reject());
+    };
+    if !target_meta.is_dir() {
+        return Err(reject());
+    }
+
+    let manifest_path = cur.join("package.json");
+    let Ok(canon_manifest) = std::fs::canonicalize(&manifest_path) else {
+        return Err(reject());
+    };
+    if !canon_manifest.starts_with(&canon_root)
+        || !std::fs::metadata(&manifest_path).is_ok_and(|m| m.is_file())
+    {
+        return Err(reject());
+    }
+    let Ok(raw_manifest) = std::fs::read_to_string(&manifest_path) else {
+        return Err(reject());
+    };
+    let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
+        return Err(reject());
+    };
+
+    // Check required or optional platform and engine constraints on the disk target manifest
+    // (`load-virtual.js#L195-L197` reloads local link targets before `build-ideal-tree.js#L207`).
+    if !target_entry.optional {
+        if !check_platform_fields(
+            target_manifest.os.as_ref(),
+            target_manifest.cpu.as_ref(),
+            target_manifest.libc.as_ref(),
+            &platform.os,
+            &platform.cpu,
+            host_libc,
+        ) {
+            return Err(IneligibleReason::IncompatiblePlatform {
+                path: target.to_owned(),
+                detail: format!(
+                    "host (os={}, cpu={}, libc={:?}) does not satisfy package constraints (os={:?}, cpu={:?}, libc={:?})",
+                    platform.os,
+                    platform.cpu,
+                    host_libc,
+                    target_manifest.os,
+                    target_manifest.cpu,
+                    target_manifest.libc,
+                ),
+            });
+        }
+        if check_required_engines {
+            match engine_eval.check(target_manifest.engines.as_ref()) {
+                EngineCheck::Pass => {}
+                EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
+                    return Err(IneligibleReason::IncompatibleEngine {
+                        path: target.to_owned(),
+                        detail,
+                    });
+                }
+            }
+        }
+    } else {
+        let platform_ok = check_platform_fields(
+            target_manifest.os.as_ref(),
+            target_manifest.cpu.as_ref(),
+            target_manifest.libc.as_ref(),
+            opt_os,
+            opt_cpu,
+            opt_libc,
+        );
+        let engine_ok = if platform_ok {
+            matches!(
+                engine_eval.check(target_manifest.engines.as_ref()),
+                EngineCheck::Pass
+            )
+        } else {
+            true
+        };
+        if !platform_ok || !engine_ok {
+            return Err(reject());
+        }
+    }
+
+    // Verify incoming specs against the planned link target (`dep-valid.js#L144-L154` `linkValid`).
+    let (Some(edges), Some(specs)) = (graph.edges_in.get(target), graph.incoming_specs.get(target))
+    else {
+        return Err(reject());
+    };
+    let mut has_dir_edge = false;
+    for (&(from, _), &spec) in edges.iter().zip(specs.iter()) {
+        if let Some(dir_rel) = parse_dir_spec_path(spec) {
+            if resolve_relpath_from(from, dir_rel).as_deref() != Some(target) {
+                return Err(reject());
+            }
+            let req_path = if from.is_empty() {
+                cwd.join(dir_rel)
+            } else {
+                cwd.join(from).join(dir_rel)
+            };
+            let Ok(canon_req) = std::fs::canonicalize(&req_path) else {
+                return Err(reject());
+            };
+            if canon_req != canon_target {
+                return Err(reject());
+            }
+            has_dir_edge = true;
+        } else if is_non_registry_spec(spec) {
+            return Err(reject());
+        } else if spec.trim() != "*" {
+            let Some(ver_raw) = target_manifest.version.as_deref() else {
+                return Err(reject());
+            };
+            let Some(ver) = npm_semver::Version::parse(ver_raw) else {
+                return Err(reject());
+            };
+            // `dep-valid.js` checks range edges with `semver.satisfies(version, spec, true)`
+            // (`loose`, without `includePrerelease`), so `^1.0.0` rejects `1.1.0-beta.1`.
+            let Some(range) = npm_semver::Range::parse(spec) else {
+                return Err(reject());
+            };
+            if !range.test(&ver) {
+                return Err(reject());
+            }
+        }
+    }
+    if !has_dir_edge {
+        return Err(reject());
+    }
+
+    check_link_target_lock_sync(target, &target_manifest, target_entry)?;
+    if target_manifest.has_bundle_dependencies() || target_entry.has_bundle_dependencies() {
+        return Err(IneligibleReason::BundledDependency {
+            path: target.to_owned(),
+            detail: "non-workspace link `bundleDependencies` is not eligible".to_owned(),
+        });
+    }
+
+    if !effective.ignore_scripts {
+        let has_manifest_script = crate::lockfile::INSTALL_LIFECYCLE_SCRIPT_EVENTS
+            .iter()
+            .any(|ev| target_manifest.scripts.contains_key(*ev));
+        let has_gyp = cur.join("binding.gyp").is_file()
+            && target_manifest.gypfile != Some(serde_json::Value::Bool(false));
+        if target_entry.has_install_script || has_manifest_script || has_gyp {
+            return Err(reject());
+        }
+    }
+
+    let pkg_name = target_manifest
+        .name
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| target_entry.name.as_deref().map(str::to_owned))
+        .or_else(|| name_from_folder(target))
+        .unwrap_or_else(|| name_from_folder(loc_str).unwrap_or_default());
+    let lock_bins = target_entry.normalized_bins(Some(&pkg_name));
+    let manifest_bins = target_manifest
+        .bin
+        .as_ref()
+        .map(|b| crate::lockfile::normalize_bin_field(b, Some(&pkg_name)));
+    if manifest_bins.as_ref().unwrap_or(&BTreeMap::new()) != &lock_bins {
+        return Err(reject());
+    }
+
+    Ok(ValidNonWsLink {
+        bins: lock_bins,
+        has_manifest_bin: target_manifest.bin.is_some(),
+    })
+}
+
+/// Verifies a non-workspace link target's disk manifest matches its lockfile entry (`name`,
+/// `version`, dependency sections, `bundleDependencies`, platform fields).
+fn check_link_target_lock_sync(
+    target: &str,
+    target_manifest: &Manifest<'_>,
+    target_entry: &LockfilePackage<'_>,
+) -> Result<(), IneligibleReason> {
+    let fallback_name = name_from_folder(target);
+    check_name_and_version(
+        target,
+        target_manifest.name.as_deref(),
+        target_manifest.version.as_deref(),
+        target_entry.name.as_deref(),
+        target_entry.version.as_deref(),
+        fallback_name.as_deref(),
+    )?;
+    compare_manifest_dep_maps(
+        target,
+        &target_manifest.dependencies,
+        &target_manifest.dev_dependencies,
+        &target_manifest.optional_dependencies,
+        &target_manifest.peer_dependencies,
+        &target_manifest.peer_dependencies_meta,
+        &target_entry.dependencies,
+        &target_entry.dev_dependencies,
+        &target_entry.optional_dependencies,
+        &target_entry.peer_dependencies,
+        &target_entry.peer_dependencies_meta,
+    )?;
+    compare_bundle_deps(target, target_manifest, target_entry)?;
+    if target_manifest.os != target_entry.os
+        || target_manifest.cpu != target_entry.cpu
+        || target_manifest.libc != target_entry.libc
+    {
+        return Err(IneligibleReason::ManifestOutOfSync {
+            path: target.to_owned(),
+            detail: "platform constraints out of sync with lockfile".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Checks an omitted non-workspace link target against its lockfile entry. Arborist reloads the
+/// `package.json` of every link target outside `node_modules`, omitted or not, and keeps the
+/// lockfile metadata when it can't (`load-virtual.js` `#resolveLinks`), so `npm ci` still reports
+/// drift such as a new required dependency. A missing manifest matches npm's fallback to the
+/// lockfile entry; any other read or parse failure falls back to npm.
+fn check_omitted_link_target_sync(
+    loc_str: &str,
+    target: &str,
+    target_entry: &LockfilePackage<'_>,
+    cwd: Option<&Path>,
+) -> Result<(), IneligibleReason> {
+    let reject = || IneligibleReason::NonWorkspaceLink {
+        path: loc_str.to_owned(),
+        target: target.to_owned(),
+    };
+    if is_inside_node_modules(target) {
+        return Ok(());
+    }
+    let Some(cwd) = cwd else {
+        return Err(reject());
+    };
+    let manifest_path = cwd.join(target).join("package.json");
+    let raw_manifest = match std::fs::read_to_string(&manifest_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(reject()),
+    };
+    let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
+        return Err(reject());
+    };
+    check_link_target_lock_sync(target, &target_manifest, target_entry)
+}
+
+/// JavaScript truthiness of a JSON value (an empty object or array is truthy).
+fn js_truthy(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
+    }
+}
+
+/// The manifest-derived fields `Shrinkwrap.metaFromNode` (`shrinkwrap.js`) writes for a link
+/// target outside `node_modules`, from either the target's `package.json` (normalized like
+/// `PackageJson.normalize`) or its lockfile entry. `bin` is compared separately against both
+/// lockfiles' normalization, and `name` by [`check_name_and_version`]. Node-level keys
+/// (`integrity`, `inBundle`, flags) come from the lockfile, not the disk manifest.
+fn link_target_lock_meta(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeMap<&'static str, serde_json::Value> {
+    let mut meta = crate::fast_path::extract_shrinkwrap_pkg_meta(obj);
+    if let Some(version) = obj.get("version").filter(|v| js_truthy(v)) {
+        meta.insert("version", version.clone());
+    }
+    // `node.isTop && node.package.devDependencies`: a target outside `node_modules` has no parent.
+    if let Some(dev) = obj.get("devDependencies").filter(|v| js_truthy(v)) {
+        meta.insert("devDependencies", dev.clone());
+    }
+    // `pkgMetaKeys` `hasInstallScript` plus `Node#hasInstallScript`, which also reads the string
+    // `install`, `preinstall` and `postinstall` scripts left by the `scripts` normalize step.
+    let scripts = obj.get("scripts").and_then(serde_json::Value::as_object);
+    let has_install_script = obj.get("hasInstallScript").is_some_and(js_truthy)
+        || ["install", "preinstall", "postinstall"].iter().any(|ev| {
+            scripts
+                .and_then(|s| s.get(*ev))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        });
+    if has_install_script {
+        meta.insert("hasInstallScript", serde_json::Value::Bool(true));
+    }
+    meta
+}
+
+/// Compares a link target's disk manifest with its raw lockfile entry through
+/// [`link_target_lock_meta`]. A missing manifest keeps the lockfile entry, as npm does.
+fn check_link_target_lock_meta(
+    loc_str: &str,
+    target: &str,
+    lock_entry: Option<&serde_json::Map<String, serde_json::Value>>,
+    cwd: Option<&Path>,
+) -> Result<(), IneligibleReason> {
+    if is_inside_node_modules(target) {
+        return Ok(());
+    }
+    let reject = || IneligibleReason::NonWorkspaceLink {
+        path: loc_str.to_owned(),
+        target: target.to_owned(),
+    };
+    let Some(cwd) = cwd else {
+        return Err(reject());
+    };
+    let raw_manifest = match std::fs::read_to_string(cwd.join(target).join("package.json")) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(reject()),
+    };
+    let raw_manifest = raw_manifest
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&raw_manifest);
+    let Ok(disk) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw_manifest)
+    else {
+        return Err(reject());
+    };
+    let Some(lock_entry) = lock_entry else {
+        return Err(reject());
+    };
+    let disk_meta = link_target_lock_meta(&disk);
+    let lock_meta = link_target_lock_meta(lock_entry);
+    let keys: BTreeSet<&str> = disk_meta.keys().chain(lock_meta.keys()).copied().collect();
+    match keys
+        .into_iter()
+        .find(|k| disk_meta.get(k) != lock_meta.get(k))
+    {
+        None => Ok(()),
+        Some(key) => Err(IneligibleReason::ManifestOutOfSync {
+            path: target.to_owned(),
+            detail: format!("`{key}` in `package.json` differs from the lockfile entry"),
+        }),
+    }
+}
+
+/// Reads the raw `packages` entries named in `wanted` from the lockfile text in one pass, skipping
+/// every other entry without building it. `None` when the text does not parse.
+fn raw_lockfile_entries(
+    raw: &str,
+    wanted: &BTreeSet<&str>,
+) -> Option<BTreeMap<String, serde_json::Map<String, serde_json::Value>>> {
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+
+    type Entries = BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
+
+    struct Packages<'w>(&'w BTreeSet<&'w str>);
+    impl<'de> DeserializeSeed<'de> for Packages<'_> {
+        type Value = Entries;
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Entries, D::Error> {
+            de.deserialize_map(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Packages<'_> {
+        type Value = Entries;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a `packages` object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
+            let mut out = Entries::new();
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if self.0.contains(key.as_ref()) {
+                    // A duplicate key keeps the last value, like `JSON.parse`.
+                    let entry = map.next_value::<serde_json::Map<String, serde_json::Value>>()?;
+                    out.insert(key.into_owned(), entry);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    struct Root<'w>(&'w BTreeSet<&'w str>);
+    impl<'de> Visitor<'de> for Root<'_> {
+        type Value = Entries;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a lockfile object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
+            let mut out = Entries::new();
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if key == "packages" {
+                    out = map.next_value_seed(Packages(self.0))?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let entries = serde::Deserializer::deserialize_map(&mut de, Root(wanted)).ok()?;
+    de.end().ok()?;
+    Some(entries)
+}
+
+/// The path of a directory dependency spec. `npm-package-arg` reads only `file:` (any case) as
+/// a directory here: it rejects `link:` with `EUNSUPPORTEDPROTOCOL` and a `npm:` alias of a
+/// directory with "aliases only work for registry deps", so neither is a valid edge.
+fn parse_dir_spec_path(spec: &str) -> Option<&str> {
+    let inner = spec.trim();
+    inner
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .map(|_| &inner[5..])
+}
+
+fn is_file_spec(spec: &str) -> bool {
+    parse_dir_spec_path(spec).is_some()
+}
+
+/// `dep-valid.js` accepts a `remote` edge only when `child.resolved === requested.fetchSpec`, and
+/// `npm-package-arg` sets an `http(s):` spec's `fetchSpec` to the raw spec. Compare the whole
+/// string so userinfo, query and any other difference reject the lockfile entry like npm does.
+fn remote_tarball_urls_match(spec_url: &str, resolved: &str) -> bool {
+    ParsedHttpUrl::parse(spec_url).is_some() && spec_url == resolved
+}
+
+/// The URL of an `https://` remote tarball spec. A `npm:` alias never qualifies: `npm-package-arg`
+/// throws "aliases only work for registry deps" for a remote subspec.
+fn is_https_remote_tarball_spec(spec: &str) -> Option<&str> {
+    let inner = spec.trim();
+    let lower = inner.to_ascii_lowercase();
+    if !lower.starts_with("https://") || inner.contains('#') {
+        return None;
+    }
+    let parsed = ParsedHttpUrl::parse(inner)?;
+    if parsed.path.ends_with(".git") {
+        return None;
+    }
+    Some(inner)
+}
+
 /// Validates that `resolved` is a registry tarball URL (not git, file tarball, or arbitrary remote
-/// URL), mirroring `workspaces/arborist/lib/arborist/reify.js#L971-L987`
-/// (`#isRegistryResolvedTarball`) and `workspaces/arborist/lib/node.js#L590-L600`
-/// (`isRegistryDependency`).
+/// URL) or an `https://` remote tarball URL with SHA-512 integrity allowed by `allow-remote`,
+/// mirroring `workspaces/arborist/lib/arborist/reify.js#L971-L987`
+/// (`#isRegistryResolvedTarball`), `workspaces/arborist/lib/node.js#L590-L600`
+/// (`isRegistryDependency`), and `build-ideal-tree.js` (`#checkAllow`).
 ///
 /// Returns how Arborist fetches the entry, for [`PrefetchSpec`].
+#[allow(clippy::too_many_arguments)]
 fn validate_registry_resolved<'e>(
     loc: &str,
     pkg_name: &str,
     resolved: &str,
+    has_sha512_integrity: bool,
     effective: &'e EffectiveConfig,
     urls: &mut RegistryUrls<'e>,
+    workspace_paths: &BTreeSet<String>,
+    edges_in: Option<&Vec<(&str, bool)>>,
     incoming_specs: Option<&Vec<&str>>,
 ) -> Result<RegistryFetch, IneligibleReason> {
-    check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
-
     // Must be an `http://` or `https://` URL (rejects `git+...`, `git://`, `file:...`, etc.).
     let Some(resolved_url) = ParsedHttpUrl::parse(resolved) else {
+        check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
         return Err(IneligibleReason::NonRegistryResolved {
             path: loc.to_owned(),
             resolved: Some(resolved.to_owned()),
@@ -8688,12 +10016,112 @@ fn validate_registry_resolved<'e>(
 
     // Reject git URLs hosted over HTTPS (e.g. `https://github.com/foo/bar.git#deadbeef`).
     if resolved_url.path.ends_with(".git") || resolved.contains('#') {
+        check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
         return Err(IneligibleReason::NonRegistryResolved {
             path: loc.to_owned(),
             resolved: Some(resolved.to_owned()),
             detail: "resolved URL appears to be a git repository".to_owned(),
         });
     }
+
+    let effective_url = apply_replace_registry_host_parsed(
+        &resolved_url,
+        urls.registry.as_ref(),
+        &effective.replace_registry_host,
+    );
+    let has_https_remote_edge = incoming_specs
+        .into_iter()
+        .flatten()
+        .any(|spec| is_https_remote_tarball_spec(spec).is_some());
+
+    if has_https_remote_edge {
+        // Every incoming edge must be either a registry spec or an `https://` tarball URL matching
+        // `resolved`, and `resolved` must be HTTPS with a SHA-512 integrity.
+        for &spec in incoming_specs.into_iter().flatten() {
+            if let Some(url) = is_https_remote_tarball_spec(spec) {
+                let same_url = remote_tarball_urls_match(url, resolved);
+                if !same_url {
+                    return Err(IneligibleReason::NonRegistryResolved {
+                        path: loc.to_owned(),
+                        resolved: Some(resolved.to_owned()),
+                        detail: format!(
+                            "incoming dependency spec `{spec}` does not match resolved URL"
+                        ),
+                    });
+                }
+            } else if is_non_registry_spec(spec) {
+                return Err(IneligibleReason::NonRegistryResolved {
+                    path: loc.to_owned(),
+                    resolved: Some(resolved.to_owned()),
+                    detail: format!("incoming dependency spec `{spec}` is not a registry spec"),
+                });
+            }
+        }
+
+        if resolved_url.scheme != "https" {
+            return Err(IneligibleReason::NonRegistryResolved {
+                path: loc.to_owned(),
+                resolved: Some(resolved.to_owned()),
+                detail: "remote tarball URL must use https://".to_owned(),
+            });
+        }
+        if !has_sha512_integrity {
+            return Err(IneligibleReason::NonRegistryResolved {
+                path: loc.to_owned(),
+                resolved: Some(resolved.to_owned()),
+                detail: "remote tarball URL requires a SHA-512 integrity".to_owned(),
+            });
+        }
+        if effective_url.as_ref() != Some(&resolved_url) {
+            return Err(IneligibleReason::NonRegistryResolved {
+                path: loc.to_owned(),
+                resolved: Some(resolved.to_owned()),
+                detail: "`replace-registry-host` may rewrite remote tarball URL".to_owned(),
+            });
+        }
+
+        let allow_remote_mode = if effective.npm_major.is_some_and(|major| major < 12) {
+            effective.allow_remote.unwrap_or(AllowSourceMode::All)
+        } else {
+            effective.allow_remote.unwrap_or(AllowSourceMode::None)
+        };
+        let is_root = edges_in.is_some_and(|edges| {
+            edges
+                .iter()
+                .any(|(from, _)| from.is_empty() || workspace_paths.contains(*from))
+        });
+        let allowed = match allow_remote_mode {
+            AllowSourceMode::All => true,
+            AllowSourceMode::None => false,
+            AllowSourceMode::Root => {
+                let all_remote_edges_root = edges_in.zip(incoming_specs).is_some_and(|(e, s)| {
+                    e.iter().zip(s).all(|((from, _), spec)| {
+                        is_https_remote_tarball_spec(spec).is_none()
+                            || from.is_empty()
+                            || workspace_paths.contains(*from)
+                    })
+                });
+                is_root && all_remote_edges_root
+            }
+        };
+        if !allowed {
+            return Err(IneligibleReason::UnsupportedConfigOption {
+                key: "allow-remote".to_owned(),
+                value: allow_remote_mode.as_str().to_owned(),
+                detail: format!("npm refuses to fetch remote tarball `{loc}` (`{resolved}`)"),
+                path: Some(loc.to_owned()),
+            });
+        }
+
+        return Ok(RegistryFetch {
+            spec_is_resolved: true,
+            allow_remote_all: false,
+            is_root,
+            is_remote_tarball: true,
+        });
+    }
+
+    check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
 
     // Determine configured registry for this package's scope (mirroring `pickRegistry`).
     let configured_registry = configured_registry(pkg_name, effective);
@@ -8704,11 +10132,6 @@ fn validate_registry_resolved<'e>(
     // rewrite outcome is indeterminate (e.g., an internationalized or non-standard URL that Node's
     // `new URL(...)` normalizes differently), so `matches_effective_configured` stays `false` and
     // Fast-Path defers to npm.
-    let effective_url = apply_replace_registry_host_parsed(
-        &resolved_url,
-        urls.registry.as_ref(),
-        &effective.replace_registry_host,
-    );
     let matches_effective_configured = effective_url
         .as_ref()
         .zip(urls.parse(configured_registry))
@@ -8768,6 +10191,8 @@ fn validate_registry_resolved<'e>(
         allow_remote_all: effective.npm_major.is_some_and(|major| major >= 11)
             && has_incoming_edges
             && matches_effective_configured,
+        is_root: false,
+        is_remote_tarball: false,
     })
 }
 
@@ -8778,6 +10203,10 @@ struct RegistryFetch {
     spec_is_resolved: bool,
     /// `#isRegistryResolvedTarball` holds on npm 11 or 12, which then passes `allowRemote: 'all'`.
     allow_remote_all: bool,
+    /// Whether at least one incoming edge is from root or a workspace (`_isRoot`).
+    is_root: bool,
+    /// Whether the entry is a non-registry `https://` remote tarball.
+    is_remote_tarball: bool,
 }
 
 /// Whether a lockfile `resolved` names a Git repository: npm records every Git dependency as
@@ -9671,7 +11100,7 @@ pub(crate) fn normalize_relpath(raw: &str) -> String {
     stack.join("/")
 }
 
-fn is_inside_node_modules(loc: &str) -> bool {
+pub(crate) fn is_inside_node_modules(loc: &str) -> bool {
     loc.starts_with("node_modules/") || loc.contains("/node_modules/")
 }
 

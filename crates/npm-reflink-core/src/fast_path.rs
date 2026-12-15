@@ -439,6 +439,9 @@ pub struct PrefetchRequest {
     /// npm 11 and 12 pass `allowRemote: 'all'` for this tarball.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_remote_all: bool,
+    /// At least one incoming edge is from root or a workspace (`_isRoot`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_root: bool,
     /// The lockfile has no SHA-512 for this package (see
     /// [`IntegrityFetch`](crate::eligibility::IntegrityFetch)): the hook only fetches it into
     /// `_cacache`, and the next run finds the SHA-512 there and ingests it.
@@ -787,6 +790,10 @@ pub struct FastPathResult {
     /// [`plan_deprecations`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deprecations: Vec<Deprecation>,
+    /// The `EBADENGINE` warnings npm would have logged building the ideal tree (see
+    /// [`crate::engine_warnings`]). Empty when npm resolved the tree itself and logged them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub published_trees: Vec<PublishedTree>,
     /// Dependencies in [`FastPathResult::script_plan`] whose built folder the hook may serve from,
@@ -995,6 +1002,7 @@ impl FastPathResult {
             bin_phases: Vec::new(),
             unreviewed_scripts,
             deprecations: Vec::new(),
+            engine_warnings: plan.engine_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
             ignore_scripts: plan.ignore_scripts,
@@ -1042,6 +1050,7 @@ impl FastPathResult {
             bin_phases: Vec::new(),
             unreviewed_scripts,
             deprecations: Vec::new(),
+            engine_warnings: plan.engine_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
             ignore_scripts: plan.ignore_scripts,
@@ -1083,6 +1092,7 @@ impl FastPathResult {
             bin_phases: Vec::new(),
             unreviewed_scripts: Vec::new(),
             deprecations: Vec::new(),
+            engine_warnings: Vec::new(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
             ignore_scripts: false,
@@ -1725,6 +1735,10 @@ fn run_fast_path_inner(
             return Ok(result);
         }
     };
+    if opts.post_resolve() {
+        // npm's `buildIdealTree` logged them resolving this tree.
+        plan.engine_warnings.clear();
+    }
     progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
     progress::done(progress::StepKind::Plan, || {
         let packages = plan
@@ -3948,7 +3962,7 @@ const BUNDLED_META_KEYS: &[&str] = &[
     "workspaces",
 ];
 
-fn is_truthy_meta_value(val: &serde_json::Value) -> bool {
+pub(crate) fn is_truthy_meta_value(val: &serde_json::Value) -> bool {
     match val {
         serde_json::Value::Null => false,
         serde_json::Value::Bool(b) => *b,
@@ -3962,7 +3976,7 @@ fn is_truthy_meta_value(val: &serde_json::Value) -> bool {
 /// Normalizes manifest-derived `Shrinkwrap.metaFromNode` fields from either an unpacked
 /// `package.json` or a `package-lock.json` `packages[loc]` entry so any metadata drift falls back
 /// to npm instead of leaking stale lockfile metadata into `node_modules/.package-lock.json`.
-fn extract_shrinkwrap_pkg_meta(
+pub(crate) fn extract_shrinkwrap_pkg_meta(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> BTreeMap<&'static str, serde_json::Value> {
     let mut out = BTreeMap::new();
@@ -6509,6 +6523,7 @@ fn prefetch_requests(plan: &Plan, missing: &[Integrity]) -> Option<Vec<PrefetchR
                 resolved: resolved.clone(),
                 integrity: Some(integrity.clone()),
                 allow_remote_all: spec.allow_remote_all,
+                is_root: spec.is_root,
                 cache_only: false,
             });
         }
@@ -6537,6 +6552,7 @@ fn integrity_fetch_requests(plan: &Plan) -> impl Iterator<Item = PrefetchRequest
                 fetch.integrity.clone()
             },
             allow_remote_all: fetch.allow_remote_all,
+            is_root: false,
             cache_only: true,
         })
 }
@@ -7578,6 +7594,7 @@ mod tests {
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
+            engine_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -7585,6 +7602,8 @@ mod tests {
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
+            link_target_bins: BTreeSet::new(),
+            recomputed_flags: BTreeMap::new(),
         }
     }
 
@@ -8125,6 +8144,7 @@ mod tests {
                         (*path).to_owned(),
                         PrefetchSpec {
                             allow_remote_all: *all,
+                            is_root: false,
                         },
                     )
                 })
@@ -8134,6 +8154,7 @@ mod tests {
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
+            engine_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -8141,6 +8162,8 @@ mod tests {
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
+            link_target_bins: BTreeSet::new(),
+            recomputed_flags: BTreeMap::new(),
         };
         let url_a = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
         let url_b = "https://registry.npmjs.org/b/-/b-1.0.0.tgz";
@@ -8168,6 +8191,7 @@ mod tests {
                     resolved: url_a.to_owned(),
                     integrity: Some(a.to_sri()),
                     allow_remote_all: true,
+                    is_root: false,
                     cache_only: false,
                 },
                 PrefetchRequest {
@@ -8176,6 +8200,7 @@ mod tests {
                     resolved: url_b.to_owned(),
                     integrity: Some(b.to_sri()),
                     allow_remote_all: false,
+                    is_root: false,
                     cache_only: false,
                 },
             ]
@@ -8339,6 +8364,7 @@ mod tests {
             omitted: Default::default(),
             inert: Default::default(),
             deprecations,
+            engine_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -8346,6 +8372,8 @@ mod tests {
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
+            link_target_bins: BTreeSet::new(),
+            recomputed_flags: BTreeMap::new(),
         };
         let deprecation = |id: &str, message: &str| Deprecation {
             id: id.to_owned(),
@@ -8426,6 +8454,7 @@ mod tests {
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
+            engine_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -8433,6 +8462,8 @@ mod tests {
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
+            link_target_bins: BTreeSet::new(),
+            recomputed_flags: BTreeMap::new(),
         };
         let run = |location: &str, cwd_rel: &str, events: &[LifecycleEvent]| NodeScriptInfo {
             location: location.to_owned(),
@@ -8577,6 +8608,7 @@ mod tests {
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
+            engine_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -8584,6 +8616,8 @@ mod tests {
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
+            link_target_bins: BTreeSet::new(),
+            recomputed_flags: BTreeMap::new(),
         };
 
         let roots = collect_top_nm_roots(&plan);
@@ -9175,6 +9209,7 @@ mod tests {
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
+            engine_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -9182,6 +9217,8 @@ mod tests {
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
+            link_target_bins: BTreeSet::new(),
+            recomputed_flags: BTreeMap::new(),
         };
 
         let isolator = CopyIsolator {
@@ -9455,6 +9492,7 @@ mod tests {
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
+            engine_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -9462,6 +9500,8 @@ mod tests {
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
+            link_target_bins: BTreeSet::new(),
+            recomputed_flags: BTreeMap::new(),
         };
 
         let mut entry_by_path = BTreeMap::new();
@@ -9608,6 +9648,7 @@ mod tests {
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
+            engine_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -9615,6 +9656,8 @@ mod tests {
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
+            link_target_bins: BTreeSet::new(),
+            recomputed_flags: BTreeMap::new(),
         };
 
         let cli: BTreeSet<String> = ["cli.js".to_owned()].into_iter().collect();

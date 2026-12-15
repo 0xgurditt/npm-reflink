@@ -139,6 +139,36 @@ pub fn format_hidden_lockfile(
     format_hidden_lockfile_with_mode(lockfile_raw, plan, manifests, HiddenBinMode::Normalize)
 }
 
+fn copy_source_entry_preserving_or_normalizing_bin(
+    source_packages: &Map<String, Value>,
+    loc: &str,
+    node_constructor_normalizes_bin: bool,
+) -> Result<Value, HiddenLockfileError> {
+    let mut entry = source_packages.get(loc).cloned().ok_or_else(|| {
+        HiddenLockfileError::MissingSourceEntry {
+            key: loc.to_owned(),
+        }
+    })?;
+    if let Some(obj) = entry.as_object_mut() {
+        if node_constructor_normalizes_bin
+            && let Some(bin_val) = obj.get("bin")
+            && let Ok(bin_json) = serde_json::to_string(bin_val)
+            && let Ok(parsed_bin) = serde_json::from_str::<crate::lockfile::BinField<'_>>(&bin_json)
+        {
+            let pkg_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| crate::lockfile::name_from_folder(loc));
+            let bins = crate::lockfile::normalize_bin_field(&parsed_bin, pkg_name.as_deref());
+            apply_hidden_entry_bin(obj, &bins, true);
+        } else {
+            strip_empty_raw_bin(obj);
+        }
+    }
+    Ok(entry)
+}
+
 /// Formats `node_modules/.package-lock.json` under the given [`HiddenBinMode`].
 pub(crate) fn format_hidden_lockfile_with_mode(
     lockfile_raw: &str,
@@ -190,6 +220,10 @@ pub(crate) fn format_hidden_lockfile_with_mode(
                     let normalize = matches!(node.kind, PlannedNodeKind::Bundled { .. })
                         || bin_mode.normalizes(plan, node);
                     apply_hidden_entry_bin(obj, &node.bins, normalize);
+                    // npm writes the flags its `calcDepFlags` computed, not the lockfile's.
+                    if let Some(flags) = plan.recomputed_flags.get(&node.path) {
+                        flags.write_json(obj);
+                    }
                 }
                 packages.insert(node.path.clone(), entry);
             }
@@ -197,39 +231,24 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     }
 
     // npm lists the extraneous entries whose parent folder has no entry although it never
-    // installs them (see `Plan::orphaned_extraneous`).
+    // installs them (see `Plan::orphaned_extraneous`), as well as link targets outside
+    // `node_modules` even when the link in `node_modules` was omitted by `--omit=...`
+    // (`shrinkwrap.js#L962-L992`: `fsChildren` remain in `root.inventory`).
     for loc in &plan.orphaned_extraneous {
-        let mut entry = source_packages
-            .get(loc)
-            .cloned()
-            .ok_or_else(|| HiddenLockfileError::MissingSourceEntry { key: loc.clone() })?;
-        if let Some(obj) = entry.as_object_mut() {
-            if plan.node_constructor_normalizes_bin
-                && let Some(bin_val) = obj.get("bin")
-                && let Ok(bin_json) = serde_json::to_string(bin_val)
-                && let Ok(parsed_bin) =
-                    serde_json::from_str::<crate::lockfile::BinField<'_>>(&bin_json)
-            {
-                let pkg_name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| crate::lockfile::name_from_folder(loc));
-                let bins = crate::lockfile::normalize_bin_field(&parsed_bin, pkg_name.as_deref());
-                apply_hidden_entry_bin(obj, &bins, true);
-            } else {
-                strip_empty_raw_bin(obj);
-            }
-        }
+        let entry = copy_source_entry_preserving_or_normalizing_bin(
+            source_packages,
+            loc,
+            plan.node_constructor_normalizes_bin,
+        )?;
         packages.insert(loc.clone(), entry);
     }
 
     // Include every workspace target referenced by a workspace link, matching
     // `shrinkwrap.js#L955-L985` (workspace fsChildren live in `root.inventory`) and
     // `load-virtual.js#L228` (workspace manifests are normalized from disk).
-    for (ws_target, ws_bins) in workspace_targets {
+    for (ws_target, ws_bins) in &workspace_targets {
         let mut entry = source_packages
-            .get(&ws_target)
+            .get(ws_target)
             .and_then(Value::as_object)
             .cloned()
             .ok_or_else(|| HiddenLockfileError::MissingSourceEntry {
@@ -238,21 +257,37 @@ pub(crate) fn format_hidden_lockfile_with_mode(
 
         if manifests
             .workspaces
-            .get(&ws_target)
+            .get(ws_target)
             .is_some_and(|m| m.bin.is_some())
+            || plan.link_target_bins.contains(ws_target)
         {
             if ws_bins.is_empty() {
                 entry.remove("bin");
             } else {
                 let bin_map: Map<String, Value> = ws_bins
-                    .into_iter()
-                    .map(|(k, v)| (k, Value::String(v)))
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
                     .collect();
                 entry.insert("bin".to_owned(), Value::Object(bin_map));
             }
         }
 
-        packages.insert(ws_target, Value::Object(entry));
+        packages.insert(ws_target.clone(), Value::Object(entry));
+    }
+
+    for loc in &plan.omitted {
+        if crate::eligibility::is_inside_node_modules(loc) || workspace_targets.contains_key(loc) {
+            continue;
+        }
+        let mut entry = copy_source_entry_preserving_or_normalizing_bin(
+            source_packages,
+            loc,
+            plan.node_constructor_normalizes_bin,
+        )?;
+        if let (Some(flags), Some(obj)) = (plan.recomputed_flags.get(loc), entry.as_object_mut()) {
+            flags.write_json(obj);
+        }
+        packages.insert(loc.clone(), entry);
     }
 
     // Mirrors `shrinkwrap.js#L1000`: hidden lockfiles omit the `""` root entry.
@@ -559,12 +594,28 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
         }
     }
 
+    let omitted_outside_nm: Vec<&str> = plan
+        .omitted
+        .iter()
+        .map(String::as_str)
+        .filter(|loc| {
+            !crate::eligibility::is_inside_node_modules(loc)
+                && !workspace_targets.contains_key(*loc)
+        })
+        .collect();
+
     if hidden_pkgs.len()
-        != plan.nodes.len() + workspace_targets.len() + plan.orphaned_extraneous.len()
+        != plan.nodes.len()
+            + workspace_targets.len()
+            + plan.orphaned_extraneous.len()
+            + omitted_outside_nm.len()
         || !plan
             .orphaned_extraneous
             .iter()
             .all(|loc| hidden_pkgs.contains_key(loc.as_str()))
+        || !omitted_outside_nm
+            .iter()
+            .all(|loc| hidden_pkgs.get(*loc).is_some_and(|e| !e.link))
     {
         return false;
     }
@@ -1751,7 +1802,10 @@ mod tests {
     "": {
       "name": "ws-test",
       "version": "1.0.0",
-      "workspaces": ["packages/*"]
+      "workspaces": ["packages/*"],
+      "optionalDependencies": {
+        "win-only": "1.0.0"
+      }
     },
     "node_modules/@demo/pkg-a": {
       "resolved": "packages/pkg-a",
@@ -1789,7 +1843,7 @@ mod tests {
         let mut manifests = ProjectManifests {
             root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(
-                r#"{"name":"ws-test","version":"1.0.0","workspaces":["packages/*"]}"#,
+                r#"{"name":"ws-test","version":"1.0.0","workspaces":["packages/*"],"optionalDependencies":{"win-only":"1.0.0"}}"#,
             )
             .unwrap()
             .into_owned(),

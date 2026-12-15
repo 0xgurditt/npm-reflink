@@ -7973,6 +7973,67 @@ fn real_npm_ci_and_install_engine_strict_dev_engines_and_optional_pruning_parity
         "expected Fast-Path done with --no-engine-strict on compatible package, got: {h_nostrict_ok_stderr}"
     );
 
+    // 2a. With `engine-strict` unset, the incompatible package stays on the Fast-Path, which
+    //     prints npm's `EBADENGINE` warning with `required` in the lockfile's key order (`npm`
+    //     before `node`), on the fresh install and on the no-op repeat.
+    let lock_warn = lock_bad.replace(
+        r#""engines":{"node":">=999.0.0"}"#,
+        r#""engines":{"npm":">=1.0.0","node":">=999.0.0"}"#,
+    );
+    assert_ne!(lock_warn, lock_bad, "fixture must reorder `engines`");
+    let v_warn = TempDir::new().unwrap();
+    let h_warn = TempDir::new().unwrap();
+    for dir in [v_warn.path(), h_warn.path()] {
+        fs::write(dir.join("package.json"), &root_bad).unwrap();
+        fs::write(dir.join("package-lock.json"), &lock_warn).unwrap();
+        fs::write(dir.join(".npmrc"), &registry_line).unwrap();
+    }
+    let ebadengine = |stderr: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(stderr)
+            .lines()
+            .filter(|l| l.starts_with("npm warn EBADENGINE"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let v_warn_out = isolated_npm_cmd(v_warn.path(), scratch.path(), cache.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(v_warn_out.status.success());
+    let v_warn_lines = ebadengine(&v_warn_out.stderr);
+    assert!(
+        v_warn_lines
+            .iter()
+            .any(|l| l.contains("required: { npm: '>=1.0.0', node: '>=999.0.0' }")),
+        "vanilla npm must warn: {v_warn_lines:?}"
+    );
+    for args in [["ci"], ["install"]] {
+        let h_warn_out = hooked_npm_cmd(
+            h_warn.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(args)
+        .args(["--offline", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        let h_warn_stderr = String::from_utf8_lossy(&h_warn_out.stderr);
+        let status = if args == ["ci"] { "done" } else { "noop" };
+        assert!(
+            h_warn_out.status.success()
+                && h_warn_stderr.contains(&format!("fast-path status={status}")),
+            "expected Fast-Path {status} with engine-strict unset, got: {h_warn_stderr}"
+        );
+        assert_eq!(
+            ebadengine(&h_warn_out.stderr),
+            v_warn_lines,
+            "npm {args:?}: EBADENGINE warnings differ from plain npm"
+        );
+    }
+
     // 2b. `--engine-strict --omit=dev` with an incompatible devDependency: npm 10 rejects it
     //     with `EBADENGINE` (so Fast-Path must fall back), whereas npm 11+ skips omitted
     //     dependencies (so Fast-Path takes `status=done`).
@@ -8724,6 +8785,370 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
         );
     } else {
         compare(&["ci", "--install-strategy=linked"], None, "fallback");
+    }
+}
+
+/// What `buildIdealTree` changes in a lockfile it loads, on the active npm: it recomputes the
+/// dependency flags (a workspace listing `kind` in both `dependencies` and `devDependencies` makes
+/// `kind` `dev`, which the lockfile records as prod), and it resolves an invalid edge of a
+/// workspace again, whose `PlaceDep` keeps the root's copy and dedupes the tree below it. The
+/// Fast-Path Install takes npm's flags (`--omit=dev` too) and leaves the invalid edge to npm.
+#[test]
+fn real_npm_recomputed_flags_and_invalid_workspace_edge_parity() {
+    let Some(npm_major) = npm_major_version() else {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    };
+    let ci_recomputes = common::active_npm_ci_prunes_extraneous();
+
+    let pkg = |name: &str, version: &str, extra: &str| {
+        build_tgz(&[
+            (
+                "package.json",
+                format!(r#"{{"name":"{name}","version":"{version}"{extra}}}"#).as_bytes(),
+                0o644,
+            ),
+            (
+                "index.js",
+                format!("module.exports = '{name}';\n").as_bytes(),
+                0o644,
+            ),
+        ])
+    };
+    let tarballs = [
+        (
+            "dep",
+            "1.0.0",
+            pkg("dep", "1.0.0", r#","dependencies":{"shared":"^1.0.0"}"#),
+        ),
+        ("shared", "1.0.0", pkg("shared", "1.0.0", "")),
+        ("kind", "1.0.0", pkg("kind", "1.0.0", "")),
+        ("inner", "1.0.0", pkg("inner", "1.0.0", "")),
+        ("inner", "2.0.0", pkg("inner", "2.0.0", "")),
+    ];
+    let tgz_path = |name: &str, version: &str| format!("/{name}/-/{name}-{version}.tgz");
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes: BTreeMap<String, Vec<u8>> = tarballs
+            .iter()
+            .map(|(name, version, (tgz, _))| (tgz_path(name, version), tgz.clone()))
+            .collect();
+        // `PlaceDep` asks for the manifest of the edge it resolves again.
+        let mut versions = serde_json::Map::new();
+        for (name, version, (_, int)) in &tarballs {
+            if *name == "inner" {
+                versions.insert(
+                    (*version).to_owned(),
+                    serde_json::json!({
+                        "name": name,
+                        "version": version,
+                        "dist": {
+                            "tarball": format!("{base}{}", tgz_path(name, version)),
+                            "integrity": int.to_sri(),
+                        },
+                    }),
+                );
+            }
+        }
+        let packument = serde_json::json!({
+            "name": "inner",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": versions,
+        });
+        routes.insert("/inner".to_owned(), packument.to_string().into_bytes());
+        routes
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    for (_, _, (tgz, int)) in &tarballs {
+        write_cacache_blob(cache.path(), int, tgz);
+    }
+    let entry = |name: &str, version: &str| {
+        let (_, _, (_, int)) = tarballs
+            .iter()
+            .find(|(n, v, _)| *n == name && *v == version)
+            .unwrap();
+        serde_json::json!({
+            "version": version,
+            "resolved": reg.url(&tgz_path(name, version)),
+            "integrity": int.to_sri(),
+        })
+    };
+    let mut dep = entry("dep", "1.0.0");
+    dep["dependencies"] = serde_json::json!({ "shared": "^1.0.0" });
+    let npmrc = format!("registry={}/\n", reg.url(""));
+
+    // `(root package.json, workspace package.json, lockfile)`.
+    let flags_project = {
+        let root = r#"{"name":"flags-app","version":"1.0.0","workspaces":["packages/w"],"dependencies":{"dep":"1.0.0"}}"#;
+        let ws = r#"{"name":"w","version":"1.0.0","dependencies":{"kind":"1.0.0"},"devDependencies":{"kind":"1.0.0"}}"#;
+        let lock = serde_json::json!({
+            "name": "flags-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "flags-app",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/w"],
+                    "dependencies": { "dep": "1.0.0" }
+                },
+                "node_modules/dep": dep.clone(),
+                "node_modules/shared": entry("shared", "1.0.0"),
+                "node_modules/w": { "resolved": "packages/w", "link": true },
+                "packages/w": {
+                    "version": "1.0.0",
+                    "dependencies": { "kind": "1.0.0" },
+                    "devDependencies": { "kind": "1.0.0" }
+                },
+                // npm computes `dev`: the workspace's `dev` edge replaces its prod edge.
+                "packages/w/node_modules/kind": entry("kind", "1.0.0")
+            }
+        });
+        (root, ws, npm_lockfile_text(&lock))
+    };
+    let dedupe_project = {
+        let root = r#"{"name":"dedupe-app","version":"1.0.0","workspaces":["packages/w"],"dependencies":{"dep":"1.0.0","inner":"1.0.0","shared":"1.0.0"}}"#;
+        let ws = r#"{"name":"w","version":"1.0.0","devDependencies":{"inner":"^1.0.0"}}"#;
+        let mut stale = entry("inner", "2.0.0");
+        stale["dev"] = serde_json::Value::Bool(true);
+        let lock = serde_json::json!({
+            "name": "dedupe-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "dedupe-app",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/w"],
+                    "dependencies": { "dep": "1.0.0", "inner": "1.0.0", "shared": "1.0.0" }
+                },
+                "node_modules/dep": dep.clone(),
+                // A duplicate of the root's `shared`, which `pruneDedupable` removes.
+                "node_modules/dep/node_modules/shared": entry("shared", "1.0.0"),
+                "node_modules/inner": entry("inner", "1.0.0"),
+                "node_modules/shared": entry("shared", "1.0.0"),
+                "node_modules/w": { "resolved": "packages/w", "link": true },
+                "packages/w": { "version": "1.0.0", "devDependencies": { "inner": "^1.0.0" } },
+                // `inner@2.0.0` doesn't satisfy the workspace's `^1.0.0`.
+                "packages/w/node_modules/inner": stale
+            }
+        });
+        (root, ws, npm_lockfile_text(&lock))
+    };
+    let write = |dir: &Path, (root, ws, lock): &(&str, &str, String)| {
+        fs::create_dir_all(dir.join("packages/w")).unwrap();
+        fs::write(dir.join("package.json"), root).unwrap();
+        fs::write(dir.join("packages/w/package.json"), ws).unwrap();
+        fs::write(dir.join("package-lock.json"), lock).unwrap();
+        fs::write(dir.join(".npmrc"), &npmrc).unwrap();
+    };
+
+    // Runs `args` with plain npm and with the hook on fresh copies of `project`, checks both end
+    // the same way, and returns the hooked run's stderr and the plain project.
+    let compare = |project: &(&str, &str, String), args: &[&str]| {
+        let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        write(v_dir.path(), project);
+        write(h_dir.path(), project);
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--no-audit", "--no-fund"]);
+        let v_out = isolated_npm_cmd(v_dir.path(), scratch.path(), cache.path())
+            .args(&full)
+            .output()
+            .unwrap();
+        let h_out = hooked_npm_cmd(
+            h_dir.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(&full)
+        .output()
+        .unwrap();
+        let v_err = String::from_utf8_lossy(&v_out.stderr).into_owned();
+        let h_err = String::from_utf8_lossy(&h_out.stderr).into_owned();
+        assert!(v_out.status.success(), "plain npm {args:?} failed: {v_err}");
+        assert!(
+            h_out.status.success(),
+            "hooked npm {args:?} failed: {h_err}"
+        );
+        // The summary without its timing (`added 4 packages in 22ms`).
+        let summary = |out: &std::process::Output| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find(|l| l.starts_with("added"))
+                .and_then(|l| l.split(" in ").next())
+                .map(str::to_owned)
+        };
+        assert_eq!(summary(&h_out), summary(&v_out), "{args:?} summary");
+        for tree in ["node_modules", "packages/w/node_modules"] {
+            assert_trees_match_npm(
+                &snapshot_tree(&v_dir.path().join(tree)),
+                &snapshot_tree(&h_dir.path().join(tree)),
+                npm_major < 11,
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(h_dir.path().join("package-lock.json")).unwrap(),
+            fs::read_to_string(v_dir.path().join("package-lock.json")).unwrap(),
+            "package-lock.json differs after {args:?}"
+        );
+        (h_err, v_dir)
+    };
+    let kind = "packages/w/node_modules/kind";
+
+    // 1. `npm ci` takes the Fast-Path with npm's flags in the Hidden Lockfile.
+    let (h_err, v_dir) = compare(&flags_project, &["ci"]);
+    assert!(h_err.contains("fast-path status=done"), "{h_err}");
+    let hidden: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(v_dir.path().join("node_modules/.package-lock.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        hidden["packages"][kind]["dev"] == serde_json::Value::Bool(true),
+        ci_recomputes,
+        "npm records the flags it computes (recomputes: {ci_recomputes}): {hidden}"
+    );
+
+    // 2. `--omit=dev` leaves out what npm computes as `dev`.
+    let (h_err, v_dir) = compare(&flags_project, &["ci", "--omit=dev"]);
+    assert!(h_err.contains("fast-path status=done"), "{h_err}");
+    assert_eq!(v_dir.path().join(kind).exists(), !ci_recomputes);
+
+    // 3. `npm install` saves npm's flags in `package-lock.json`: only Arborist's own tree goes to
+    //    the Fast-Path.
+    let (h_err, v_dir) = compare(&flags_project, &["install"]);
+    assert!(
+        !h_err.contains("fast-path status=done") || h_err.contains("post-resolve fast-path"),
+        "{h_err}"
+    );
+    let saved = fs::read_to_string(v_dir.path().join("package-lock.json")).unwrap();
+    assert_ne!(saved, flags_project.2, "npm saves the flags it computes");
+
+    // 4. The invalid workspace edge: npm keeps the root's `inner` and dedupes `shared` under
+    //    `dep`. The hook leaves resolving to npm, then installs the tree npm resolved.
+    for args in [&["ci"][..], &["ci", "--omit=dev"][..]] {
+        let (h_err, v_dir) = compare(&dedupe_project, args);
+        assert!(
+            !v_dir
+                .path()
+                .join("node_modules/dep/node_modules/shared")
+                .exists(),
+            "npm dedupes the tree it resolves again"
+        );
+        assert!(h_err.contains("fast-path status=fallback"), "{h_err}");
+        assert!(
+            h_err.contains("post-resolve fast-path: status=done"),
+            "{args:?}: {h_err}"
+        );
+    }
+}
+
+/// A link target outside `node_modules` is a top node in Arborist, so its `devDependencies` count:
+/// the root depends on `file:vendor/code`, whose only `devDependencies` entry links
+/// `vendor/extra`. npm writes the lockfile; `npm ci` (with and without `--omit=dev`) and
+/// `npm install` then take the Fast-Path and end like plain npm, Hidden Lockfile included.
+#[test]
+fn real_npm_link_target_dev_dependencies_parity() {
+    let Some(npm_major) = npm_major_version() else {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    };
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let write_sources = |dir: &Path| {
+        fs::create_dir_all(dir.join("vendor/code")).unwrap();
+        fs::create_dir_all(dir.join("vendor/extra")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","version":"1.0.0","dependencies":{"@demo/code":"file:vendor/code"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vendor/code/package.json"),
+            r#"{"name":"@demo/code","version":"0.1.0","devDependencies":{"extra":"file:../extra"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vendor/extra/package.json"),
+            r#"{"name":"extra","version":"2.0.0","bin":{"extra":"cli.js"}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("vendor/extra/cli.js"), "#!/usr/bin/env node\n").unwrap();
+    };
+    let template = TempDir::new().unwrap();
+    write_sources(template.path());
+    let out = isolated_npm_cmd(template.path(), scratch.path(), cache.path())
+        .args(["install", "--package-lock-only", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock = fs::read_to_string(template.path().join("package-lock.json")).unwrap();
+    assert!(lock.contains(r#""resolved": "vendor/extra""#), "{lock}");
+
+    for args in [&["ci"][..], &["ci", "--omit=dev"][..], &["install"][..]] {
+        let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        for dir in [v_dir.path(), h_dir.path()] {
+            write_sources(dir);
+            fs::write(dir.join("package-lock.json"), &lock).unwrap();
+        }
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--no-audit", "--no-fund"]);
+        let v_out = isolated_npm_cmd(v_dir.path(), scratch.path(), cache.path())
+            .args(&full)
+            .output()
+            .unwrap();
+        let h_out = hooked_npm_cmd(
+            h_dir.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(&full)
+        .output()
+        .unwrap();
+        let h_err = String::from_utf8_lossy(&h_out.stderr);
+        assert!(
+            v_out.status.success(),
+            "plain npm {args:?}: {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        assert!(h_out.status.success(), "hooked npm {args:?}: {h_err}");
+        assert!(h_err.contains("fast-path status=done"), "{args:?}: {h_err}");
+        // The targets too: npm makes the `bin` of a linked target executable in place.
+        for tree in ["node_modules", "vendor"] {
+            assert_trees_match_npm(
+                &snapshot_tree(&v_dir.path().join(tree)),
+                &snapshot_tree(&h_dir.path().join(tree)),
+                npm_major < 11,
+            );
+        }
+        for file in ["node_modules/.package-lock.json", "package-lock.json"] {
+            assert_eq!(
+                fs::read_to_string(h_dir.path().join(file)).unwrap(),
+                fs::read_to_string(v_dir.path().join(file)).unwrap(),
+                "{file} after {args:?}"
+            );
+        }
+        assert_eq!(
+            h_dir.path().join("node_modules/extra").exists(),
+            args.len() == 1,
+            "{args:?}"
+        );
     }
 }
 
@@ -11116,9 +11541,12 @@ const env = { npm_command: 'install' };
 const arb = { path: '/p', options: { workspacesEnabled: true, workspaces: [] } };
 assert.equal(postResolveOptionsDecline(arb, {}, env), null);
 assert.equal(postResolveOptionsDecline(arb, { add: [] }, env), null);
+// `npm ci` reifies with `save: false` once it has resolved and validated its lockfile.
+assert.equal(postResolveOptionsDecline(arb, { save: false }, { npm_command: 'ci' }), null);
 for (const [why, a, options, e] of [
   ['no project path', { ...arb, path: '' }, {}, env],
-  ['npm ci', arb, {}, { npm_command: 'ci' }],
+  ['npm update', arb, {}, { npm_command: 'update' }],
+  ['npm without a command', arb, {}, {}],
   ['global install', arb, { global: true }, env],
   ['dry run', { ...arb, options: { ...arb.options, dryRun: true } }, {}, env],
   ['package-lock-only', arb, { packageLockOnly: true }, env],
@@ -11190,6 +11618,12 @@ assert.equal(
 );
 const bundler = node('node_modules/b', { package: { bundleDependencies: ['c'] } });
 assert.equal(postResolveTreeDecline({}, makeTree([bundler])), 'bundled dependencies of node_modules/b');
+const inertBundler = node('node_modules/w', { inert: true, package: { bundleDependencies: ['c'] } });
+assert.equal(
+  postResolveTreeDecline({}, makeTree([inertBundler])),
+  null,
+  'reify never unpacks an inert bundler',
+);
 bundler.children.set('c', node('node_modules/b/node_modules/c', { inBundle: true }));
 assert.equal(postResolveTreeDecline({}, makeTree([bundler])), null);
 
@@ -12016,5 +12450,1175 @@ for (const [p, r, resolveds] of spellings) {
         "Hidden Lockfile check failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn real_npm_disjoint_nested_overrides_and_non_workspace_link_parity() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let scratch = tmp.path().join("scratch");
+    let cache_dir = tmp.path().join("npm-cache");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::write(scratch.join("empty.npmrc"), "").unwrap();
+    fs::write(scratch.join("empty-global.npmrc"), "").unwrap();
+    let hook_path = write_isolated_hook(&home);
+
+    let (dep_a_tgz, dep_a_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep-a","version":"1.0.0","dependencies":{"sub-pkg":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'a';\n", 0o644),
+    ]);
+    let (dep_b_tgz, dep_b_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep-b","version":"1.0.0","dependencies":{"sub-pkg":"^2.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'b';\n", 0o644),
+    ]);
+    let (sub_1_tgz, sub_1_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"sub-pkg","version":"1.2.0","dependencies":{"leaf-pkg":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 1;\n", 0o644),
+    ]);
+    let (sub_2_tgz, sub_2_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"sub-pkg","version":"2.3.0","dependencies":{"leaf-pkg":"^2.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 2;\n", 0o644),
+    ]);
+    let (leaf_1_tgz, leaf_1_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"leaf-pkg","version":"1.1.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'leaf1';\n", 0o644),
+    ]);
+    let (leaf_2_tgz, leaf_2_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"leaf-pkg","version":"2.2.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'leaf2';\n", 0o644),
+    ]);
+
+    for (int, bytes) in [
+        (&dep_a_int, &dep_a_tgz),
+        (&dep_b_int, &dep_b_tgz),
+        (&sub_1_int, &sub_1_tgz),
+        (&sub_2_int, &sub_2_tgz),
+        (&leaf_1_int, &leaf_1_tgz),
+        (&leaf_2_int, &leaf_2_tgz),
+    ] {
+        write_cacache_blob(&cache_dir, int, bytes);
+    }
+
+    let mut routes = BTreeMap::new();
+    routes.insert("/dep-a/-/dep-a-1.0.0.tgz".to_owned(), dep_a_tgz);
+    routes.insert("/dep-b/-/dep-b-1.0.0.tgz".to_owned(), dep_b_tgz);
+    routes.insert("/sub-pkg/-/sub-pkg-1.2.0.tgz".to_owned(), sub_1_tgz);
+    routes.insert("/sub-pkg/-/sub-pkg-2.3.0.tgz".to_owned(), sub_2_tgz);
+    routes.insert("/leaf-pkg/-/leaf-pkg-1.1.0.tgz".to_owned(), leaf_1_tgz);
+    routes.insert("/leaf-pkg/-/leaf-pkg-2.2.0.tgz".to_owned(), leaf_2_tgz);
+    let registry = LocalTarballRegistry::start(routes);
+
+    let init_project = |dir: &Path| {
+        fs::create_dir_all(dir.join("packages/api")).unwrap();
+        fs::create_dir_all(dir.join("vendor/code/bin")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "root",
+                "private": true,
+                "workspaces": ["packages/*"],
+                "dependencies": {
+                    "dep-a": "^1.0.0",
+                    "dep-b": "^1.0.0"
+                },
+                "overrides": {
+                    "sub-pkg@1": { "leaf-pkg": "1.1.0" },
+                    "sub-pkg@2": { "leaf-pkg": "2.2.0" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("packages/api/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/api",
+                "version": "1.0.0",
+                "devDependencies": {
+                    "@demo/code": "file:../../vendor/code"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vendor/code/bin/cli.js"),
+            "#!/usr/bin/env node\nconsole.log('ok');\n",
+        )
+        .unwrap();
+
+        let lock = serde_json::json!({
+            "name": "root",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "root",
+                    "workspaces": ["packages/*"],
+                    "dependencies": {
+                        "dep-a": "^1.0.0",
+                        "dep-b": "^1.0.0"
+                    }
+                },
+                "node_modules/@demo/api": { "resolved": "packages/api", "link": true },
+                "node_modules/@demo/code": { "resolved": "vendor/code", "link": true },
+                "node_modules/dep-a": {
+                    "version": "1.0.0",
+                    "resolved": registry.url("/dep-a/-/dep-a-1.0.0.tgz"),
+                    "integrity": dep_a_int.to_sri(),
+                    "dependencies": { "sub-pkg": "^1.0.0" }
+                },
+                "node_modules/dep-a/node_modules/leaf-pkg": {
+                    "version": "1.1.0",
+                    "resolved": registry.url("/leaf-pkg/-/leaf-pkg-1.1.0.tgz"),
+                    "integrity": leaf_1_int.to_sri()
+                },
+                "node_modules/dep-a/node_modules/sub-pkg": {
+                    "version": "1.2.0",
+                    "resolved": registry.url("/sub-pkg/-/sub-pkg-1.2.0.tgz"),
+                    "integrity": sub_1_int.to_sri(),
+                    "dependencies": { "leaf-pkg": "^1.0.0" }
+                },
+                "node_modules/dep-b": {
+                    "version": "1.0.0",
+                    "resolved": registry.url("/dep-b/-/dep-b-1.0.0.tgz"),
+                    "integrity": dep_b_int.to_sri(),
+                    "dependencies": { "sub-pkg": "^2.0.0" }
+                },
+                "node_modules/leaf-pkg": {
+                    "version": "2.2.0",
+                    "resolved": registry.url("/leaf-pkg/-/leaf-pkg-2.2.0.tgz"),
+                    "integrity": leaf_2_int.to_sri()
+                },
+                "node_modules/sub-pkg": {
+                    "version": "2.3.0",
+                    "resolved": registry.url("/sub-pkg/-/sub-pkg-2.3.0.tgz"),
+                    "integrity": sub_2_int.to_sri(),
+                    "dependencies": { "leaf-pkg": "^2.0.0" }
+                },
+                "packages/api": {
+                    "name": "@demo/api",
+                    "version": "1.0.0",
+                    "devDependencies": { "@demo/code": "file:../../vendor/code" }
+                },
+                "vendor/code": {
+                    "name": "@demo/code",
+                    "version": "0.1.0",
+                    "dev": true,
+                    "bin": { "vendor-cli": "bin/cli.js" }
+                }
+            }
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let vanilla_dir = tmp.path().join("vanilla");
+    let hook_cold_dir = tmp.path().join("hook-cold");
+    let hook_warm_dir = tmp.path().join("hook-warm");
+    init_project(&vanilla_dir);
+    init_project(&hook_cold_dir);
+    init_project(&hook_warm_dir);
+
+    let vanilla_ci = isolated_npm_cmd(&vanilla_dir, &scratch, &cache_dir)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    assert!(
+        vanilla_ci.status.success(),
+        "vanilla npm ci failed: {}",
+        String::from_utf8_lossy(&vanilla_ci.stderr)
+    );
+    let vanilla_tree = snapshot_tree(&vanilla_dir.join("node_modules"));
+
+    for (label, dir, expected_status) in [
+        ("cold-store", &hook_cold_dir, "fast-path status=done"),
+        ("warm-store", &hook_warm_dir, "fast-path status=done"),
+    ] {
+        let out = hooked_npm_cmd(dir, &scratch, &cache_dir, &store_dir, &hook_path, true)
+            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .env("npm_config_registry", registry.url(""))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{label} failed:\n{stderr}");
+        assert!(
+            stderr.contains(expected_status),
+            "{label} expected `{expected_status}`, got:\n{stderr}"
+        );
+        let hook_tree = snapshot_tree(&dir.join("node_modules"));
+        assert_trees_match_npm(&vanilla_tree, &hook_tree, true);
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::read_link(dir.join("node_modules/@demo/code")).unwrap(),
+                std::path::PathBuf::from("../../vendor/code")
+            );
+            assert_eq!(
+                fs::read_link(dir.join("node_modules/.bin/vendor-cli")).unwrap(),
+                std::path::PathBuf::from("../@demo/code/bin/cli.js")
+            );
+        }
+
+        let vanilla_ls = isolated_npm_cmd(&vanilla_dir, &scratch, &cache_dir)
+            .args(["ls", "--all", "--json"])
+            .output()
+            .unwrap();
+        let hook_ls = isolated_npm_cmd(dir, &scratch, &cache_dir)
+            .args(["ls", "--all", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(vanilla_ls.status.code(), hook_ls.status.code());
+        let mut v_ls: serde_json::Value = serde_json::from_slice(&vanilla_ls.stdout).unwrap();
+        let mut h_ls: serde_json::Value = serde_json::from_slice(&hook_ls.stdout).unwrap();
+        // `npm ls --all --json` may include absolute project `path` at the root.
+        v_ls.as_object_mut().unwrap().remove("path");
+        h_ls.as_object_mut().unwrap().remove("path");
+        assert_eq!(h_ls, v_ls, "{label} npm ls output differed");
+    }
+
+    // `npm install` over the installed tree takes Fast-Path `noop`.
+    let noop_out = hooked_npm_cmd(
+        &hook_warm_dir,
+        &scratch,
+        &cache_dir,
+        &store_dir,
+        &hook_path,
+        true,
+    )
+    .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let noop_stderr = String::from_utf8_lossy(&noop_out.stderr);
+    assert!(noop_out.status.success(), "noop failed:\n{noop_stderr}");
+    assert!(
+        noop_stderr.contains("fast-path status=noop"),
+        "expected fast-path status=noop, got:\n{noop_stderr}"
+    );
+
+    // A non-workspace link target with an error falls back before touching `node_modules`
+    // and matches vanilla npm's exit code and state.
+    let v_miss_dir = tmp.path().join("vanilla-missing-link");
+    let h_miss_dir = tmp.path().join("hook-missing-link");
+    init_project(&v_miss_dir);
+    init_project(&h_miss_dir);
+    fs::remove_dir_all(v_miss_dir.join("vendor/code")).unwrap();
+    fs::remove_dir_all(h_miss_dir.join("vendor/code")).unwrap();
+    fs::create_dir_all(v_miss_dir.join("node_modules/sentinel")).unwrap();
+    fs::create_dir_all(h_miss_dir.join("node_modules/sentinel")).unwrap();
+    fs::write(v_miss_dir.join("node_modules/sentinel/ok.txt"), "keep").unwrap();
+    fs::write(h_miss_dir.join("node_modules/sentinel/ok.txt"), "keep").unwrap();
+
+    let v_miss = isolated_npm_cmd(&v_miss_dir, &scratch, &cache_dir)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_miss = hooked_npm_cmd(
+        &h_miss_dir,
+        &scratch,
+        &cache_dir,
+        &store_dir,
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_miss_err = String::from_utf8_lossy(&h_miss.stderr);
+    assert_eq!(
+        v_miss.status.code(),
+        h_miss.status.code(),
+        "exit code mismatch; vanilla:\n{}\nhook:\n{h_miss_err}",
+        String::from_utf8_lossy(&v_miss.stderr)
+    );
+    assert!(
+        h_miss_err.contains("fast-path status=fallback")
+            && h_miss_err.contains("non-workspace link"),
+        "expected non-workspace-link fallback, got:\n{h_miss_err}"
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&v_miss_dir.join("node_modules")),
+        &snapshot_tree(&h_miss_dir.join("node_modules")),
+        false,
+    );
+
+    // Dev-only link target flags (`dev: true` only on `vendor/code`) omit the symlink, `.bin`, and
+    // Hidden Lockfile entries under `--omit=dev` identically to vanilla npm.
+    let v_omit_dir = tmp.path().join("vanilla-omit-dev");
+    let h_omit_dir = tmp.path().join("hook-omit-dev");
+    init_project(&v_omit_dir);
+    init_project(&h_omit_dir);
+    let v_omit = isolated_npm_cmd(&v_omit_dir, &scratch, &cache_dir)
+        .args([
+            "ci",
+            "--omit=dev",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_omit = hooked_npm_cmd(
+        &h_omit_dir,
+        &scratch,
+        &cache_dir,
+        &store_dir,
+        &hook_path,
+        true,
+    )
+    .args([
+        "ci",
+        "--omit=dev",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_omit_err = String::from_utf8_lossy(&h_omit.stderr);
+    assert!(v_omit.status.success(), "vanilla omit=dev failed");
+    assert!(
+        h_omit.status.success(),
+        "hook omit=dev failed:\n{h_omit_err}"
+    );
+    assert!(
+        h_omit_err.contains("fast-path status=done"),
+        "expected omit=dev fast-path status=done, got:\n{h_omit_err}"
+    );
+    assert!(!h_omit_dir.join("node_modules/@demo/code").exists());
+    assert!(!h_omit_dir.join("node_modules/.bin/vendor-cli").exists());
+    assert_trees_match_npm(
+        &snapshot_tree(&v_omit_dir.join("node_modules")),
+        &snapshot_tree(&h_omit_dir.join("node_modules")),
+        true,
+    );
+    let v_hidden_omit =
+        fs::read_to_string(v_omit_dir.join("node_modules/.package-lock.json")).unwrap();
+    let h_hidden_omit =
+        fs::read_to_string(h_omit_dir.join("node_modules/.package-lock.json")).unwrap();
+    assert_eq!(
+        h_hidden_omit, v_hidden_omit,
+        "omit=dev hidden lockfile differed"
+    );
+
+    // npm reloads omitted link targets too: a new dependency on the dev-only target fails
+    // `npm ci --omit=dev`, so the hook must fall back instead of skipping the omitted link.
+    for d in [&v_omit_dir, &h_omit_dir] {
+        fs::create_dir_all(d.join("vendor/extra")).unwrap();
+        fs::write(
+            d.join("vendor/extra/package.json"),
+            r#"{"name":"extra-code","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            d.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "dependencies": { "extra-code": "file:../extra" },
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let omit_args = [
+        "ci",
+        "--omit=dev",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ];
+    let v_omit_sync = isolated_npm_cmd(&v_omit_dir, &scratch, &cache_dir)
+        .args(omit_args)
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_omit_sync = hooked_npm_cmd(
+        &h_omit_dir,
+        &scratch,
+        &cache_dir,
+        &store_dir,
+        &hook_path,
+        true,
+    )
+    .args(omit_args)
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_omit_sync_err = String::from_utf8_lossy(&h_omit_sync.stderr);
+    assert!(
+        !v_omit_sync.status.success(),
+        "vanilla omit=dev ci with an out-of-sync dev link target should fail"
+    );
+    assert_eq!(
+        v_omit_sync.status.code(),
+        h_omit_sync.status.code(),
+        "exit code mismatch; vanilla:\n{}\nhook:\n{h_omit_sync_err}",
+        String::from_utf8_lossy(&v_omit_sync.stderr)
+    );
+    assert!(
+        h_omit_sync_err.contains("fast-path status=fallback"),
+        "expected fallback on out-of-sync omitted link target, got:\n{h_omit_sync_err}"
+    );
+
+    // Required target declaring an unsupported OS falls back and matches vanilla `EBADPLATFORM`.
+    let v_os_dir = tmp.path().join("vanilla-bad-os");
+    let h_os_dir = tmp.path().join("hook-bad-os");
+    init_project(&v_os_dir);
+    init_project(&h_os_dir);
+    for d in [&v_os_dir, &h_os_dir] {
+        // Make `@demo/code` a required dependency so `--ignore-scripts` still checks platform.
+        fs::write(
+            d.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "os": ["aix"],
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let v_os = isolated_npm_cmd(&v_os_dir, &scratch, &cache_dir)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_os = hooked_npm_cmd(
+        &h_os_dir, &scratch, &cache_dir, &store_dir, &hook_path, true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_os_err = String::from_utf8_lossy(&h_os.stderr);
+    assert!(!v_os.status.success(), "vanilla EBADPLATFORM should fail");
+    assert_eq!(v_os.status.code(), h_os.status.code());
+    assert!(
+        h_os_err.contains("fast-path status=fallback") && h_os_err.contains("EBADPLATFORM"),
+        "expected fallback + EBADPLATFORM, got:\n{h_os_err}"
+    );
+
+    // Editing `vendor/code/package.json` on disk to add a new required dependency forces fallback on
+    // both `npm ci` (matching npm's sync error) and `npm install` (resolving the new edge).
+    for d in [&v_os_dir, &h_os_dir] {
+        fs::create_dir_all(d.join("vendor/extra")).unwrap();
+        fs::write(
+            d.join("vendor/extra/package.json"),
+            r#"{"name":"extra-code","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            d.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "dependencies": { "extra-code": "file:../extra" },
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let v_sync_ci = isolated_npm_cmd(&v_os_dir, &scratch, &cache_dir)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_sync_ci = hooked_npm_cmd(
+        &h_os_dir, &scratch, &cache_dir, &store_dir, &hook_path, true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_sync_ci_err = String::from_utf8_lossy(&h_sync_ci.stderr);
+    assert!(
+        !v_sync_ci.status.success(),
+        "vanilla modified target ci should fail"
+    );
+    assert_eq!(v_sync_ci.status.code(), h_sync_ci.status.code());
+    assert!(
+        h_sync_ci_err.contains("fast-path status=fallback"),
+        "expected fallback on out-of-sync link target ci, got:\n{h_sync_ci_err}"
+    );
+
+    // On an already-installed tree, `npm install` also falls back before mutating `node_modules`
+    // and resolves the newly added dependency identically to vanilla npm.
+    for d in [&vanilla_dir, &hook_warm_dir] {
+        fs::create_dir_all(d.join("vendor/extra")).unwrap();
+        fs::write(
+            d.join("vendor/extra/package.json"),
+            r#"{"name":"extra-code","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            d.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "dependencies": { "extra-code": "file:../extra" },
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let v_sync_install = isolated_npm_cmd(&vanilla_dir, &scratch, &cache_dir)
+        .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_sync_install = hooked_npm_cmd(
+        &hook_warm_dir,
+        &scratch,
+        &cache_dir,
+        &store_dir,
+        &hook_path,
+        true,
+    )
+    .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_sync_install_err = String::from_utf8_lossy(&h_sync_install.stderr);
+    assert!(
+        v_sync_install.status.success(),
+        "vanilla install with new dep failed: {}",
+        String::from_utf8_lossy(&v_sync_install.stderr)
+    );
+    assert!(
+        h_sync_install.status.success(),
+        "hook install with new dep failed:\n{h_sync_install_err}"
+    );
+    assert!(
+        h_sync_install_err.contains("fast-path status=fallback"),
+        "expected fallback before npm install resolution, got:\n{h_sync_install_err}"
+    );
+    assert!(hook_warm_dir.join("node_modules/extra-code").exists());
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla_dir.join("node_modules")),
+        &snapshot_tree(&hook_warm_dir.join("node_modules")),
+        false,
+    );
+
+    // A metadata-only edit to the target (`license`, same version and dependencies) makes npm
+    // write the new field into the Hidden Lockfile on `ci` and into both lockfiles on `install`.
+    // The hook must leave both lockfiles, the tree and the exit code as npm does.
+    let v_meta_dir = tmp.path().join("vanilla-meta");
+    let h_meta_dir = tmp.path().join("hook-meta");
+    for d in [&v_meta_dir, &h_meta_dir] {
+        init_project(d);
+        fs::write(
+            d.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "license": "MIT",
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    for command in ["ci", "install"] {
+        let args = [command, "--ignore-scripts", "--no-audit", "--no-fund"];
+        let v_meta = isolated_npm_cmd(&v_meta_dir, &scratch, &cache_dir)
+            .args(args)
+            .env("npm_config_registry", registry.url(""))
+            .output()
+            .unwrap();
+        let h_meta = hooked_npm_cmd(
+            &h_meta_dir,
+            &scratch,
+            &cache_dir,
+            &store_dir,
+            &hook_path,
+            true,
+        )
+        .args(args)
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+        let h_meta_err = String::from_utf8_lossy(&h_meta.stderr);
+        assert!(
+            v_meta.status.success(),
+            "vanilla {command} with a license-only edit failed: {}",
+            String::from_utf8_lossy(&v_meta.stderr)
+        );
+        assert_eq!(
+            v_meta.status.code(),
+            h_meta.status.code(),
+            "{command} exit code mismatch:\n{h_meta_err}"
+        );
+        assert!(
+            h_meta_err.contains("fast-path status=fallback"),
+            "expected {command} to fall back on target metadata drift, got:\n{h_meta_err}"
+        );
+        for lockfile in ["package-lock.json", "node_modules/.package-lock.json"] {
+            assert_eq!(
+                fs::read_to_string(h_meta_dir.join(lockfile)).unwrap(),
+                fs::read_to_string(v_meta_dir.join(lockfile)).unwrap(),
+                "{command}: {lockfile} differed"
+            );
+        }
+        assert_trees_match_npm(
+            &snapshot_tree(&v_meta_dir.join("node_modules")),
+            &snapshot_tree(&h_meta_dir.join("node_modules")),
+            false,
+        );
+    }
+    let hidden: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(v_meta_dir.join("node_modules/.package-lock.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        hidden["packages"]["vendor/code"]["license"], "MIT",
+        "vanilla npm should record the edited license"
+    );
+
+    // `npm-package-arg` rejects a `link:` spec and a `npm:` alias of a directory. With either
+    // spec on a root dependency, the hook must fall back so npm reports the error, without
+    // creating `node_modules`.
+    for (spec, npm_error) in [
+        ("link:vendor/code", "EUNSUPPORTEDPROTOCOL"),
+        (
+            "npm:@demo/code@file:vendor/code",
+            "aliases only work for registry deps",
+        ),
+    ] {
+        let v_dir = tmp.path().join("vanilla-bad-spec");
+        let h_dir = tmp.path().join("hook-bad-spec");
+        for d in [&v_dir, &h_dir] {
+            let _ = fs::remove_dir_all(d);
+            init_project(d);
+            let mut manifest: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(d.join("package.json")).unwrap()).unwrap();
+            manifest["dependencies"]["@demo/code"] = serde_json::json!(spec);
+            fs::write(
+                d.join("package.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            let mut lock: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(d.join("package-lock.json")).unwrap())
+                    .unwrap();
+            lock["packages"][""]["dependencies"]["@demo/code"] = serde_json::json!(spec);
+            lock["packages"]["vendor/code"]
+                .as_object_mut()
+                .unwrap()
+                .remove("dev");
+            fs::write(
+                d.join("package-lock.json"),
+                serde_json::to_string_pretty(&lock).unwrap(),
+            )
+            .unwrap();
+        }
+        let args = ["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
+        let v_out = isolated_npm_cmd(&v_dir, &scratch, &cache_dir)
+            .args(args)
+            .env("npm_config_registry", registry.url(""))
+            .output()
+            .unwrap();
+        let h_out = hooked_npm_cmd(&h_dir, &scratch, &cache_dir, &store_dir, &hook_path, true)
+            .args(args)
+            .env("npm_config_registry", registry.url(""))
+            .output()
+            .unwrap();
+        let v_err = String::from_utf8_lossy(&v_out.stderr);
+        let h_err = String::from_utf8_lossy(&h_out.stderr);
+        assert!(
+            !v_out.status.success() && v_err.contains(npm_error),
+            "vanilla npm should reject `{spec}` with `{npm_error}`:\n{v_err}"
+        );
+        assert_eq!(
+            v_out.status.code(),
+            h_out.status.code(),
+            "`{spec}` exit code mismatch:\n{h_err}"
+        );
+        assert!(
+            h_err.contains("fast-path status=fallback") && h_err.contains(npm_error),
+            "expected `{spec}` to fall back with `{npm_error}`, got:\n{h_err}"
+        );
+        assert_eq!(
+            h_dir.join("node_modules").exists(),
+            v_dir.join("node_modules").exists(),
+            "`{spec}`: node_modules presence differed"
+        );
+        assert!(
+            !h_dir.join("node_modules").exists(),
+            "`{spec}`: the hook created node_modules"
+        );
+    }
+}
+
+#[test]
+fn real_npm_https_remote_tarball_parity_and_allow_remote() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let scratch = tmp.path().join("scratch");
+    let cache_dir = tmp.path().join("npm-cache");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::write(scratch.join("empty.npmrc"), "").unwrap();
+    fs::write(scratch.join("empty-global.npmrc"), "").unwrap();
+    let hook_path = write_isolated_hook(&home);
+
+    let (remote_tgz, remote_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"remote-pkg","version":"1.0.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'remote';\n", 0o644),
+    ]);
+    let (other_tgz, other_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"remote-pkg","version":"1.0.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'tampered';\n", 0o644),
+    ]);
+    let (mid_tgz, mid_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"mid-pkg","version":"1.0.0","dependencies":{"remote-pkg":"https://cdn.example.test/remote-pkg-1.0.0.tgz"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'mid';\n", 0o644),
+    ]);
+
+    let _ = other_int;
+
+    let remote_url = "https://cdn.example.test/remote-pkg-1.0.0.tgz";
+    let stub = tmp.path().join("remote-stub.cjs");
+    fs::write(
+        &stub,
+        r#"'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+let entry = '';
+try { entry = fs.realpathSync(process.argv[1] || ''); } catch {}
+if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) {
+  const npmDir = path.dirname(path.dirname(entry));
+  const pacoteMain = require.resolve('pacote', { paths: [npmDir] });
+  const { RemoteFetcher } = require(pacoteMain);
+  const key = Symbol.for('pacote.Fetcher._tarballFromResolved');
+  const original = RemoteFetcher.prototype[key];
+  RemoteFetcher.prototype[key] = function remoteStub() {
+    const url = String(this.resolved);
+    if (!url.startsWith('https://cdn.example.test/')) return original.call(this);
+    const prev = this.resolved;
+    this.resolved = url.includes('?v=2') && process.env.FAKE_REMOTE_V2_HTTP_URL
+      ? process.env.FAKE_REMOTE_V2_HTTP_URL
+      : process.env.FAKE_REMOTE_HTTP_URL;
+    try {
+      return original.call(this);
+    } finally {
+      this.resolved = prev;
+    }
+  };
+}
+"#,
+    )
+    .unwrap();
+
+    let mut routes = BTreeMap::new();
+    routes.insert("/cdn/remote-pkg-1.0.0.tgz".to_owned(), remote_tgz);
+    routes.insert("/cdn/tampered-pkg.tgz".to_owned(), other_tgz);
+    routes.insert("/mid-pkg/-/mid-pkg-1.0.0.tgz".to_owned(), mid_tgz);
+    let registry = LocalTarballRegistry::start(routes);
+    let ok_http_url = registry.url("/cdn/remote-pkg-1.0.0.tgz");
+    let tampered_http_url = registry.url("/cdn/tampered-pkg.tgz");
+    let missing_http_url = registry.url("/cdn/missing.tgz");
+
+    let write_proj = |dir: &Path, integrity: Option<&str>, transitive: bool| {
+        fs::create_dir_all(dir).unwrap();
+        let pkg = if transitive {
+            serde_json::json!({
+                "name": "remote-app",
+                "version": "1.0.0",
+                "dependencies": { "mid-pkg": "1.0.0" }
+            })
+        } else {
+            serde_json::json!({
+                "name": "remote-app",
+                "version": "1.0.0",
+                "dependencies": { "remote-pkg": remote_url }
+            })
+        };
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&pkg).unwrap(),
+        )
+        .unwrap();
+        let mut remote_entry = serde_json::json!({
+            "version": "1.0.0",
+            "resolved": remote_url
+        });
+        if let Some(int) = integrity {
+            remote_entry["integrity"] = serde_json::json!(int);
+        }
+        let mut pkgs = serde_json::Map::new();
+        pkgs.insert(
+            String::new(),
+            serde_json::json!({
+                "name": "remote-app",
+                "version": "1.0.0",
+                "dependencies": pkg["dependencies"]
+            }),
+        );
+        if transitive {
+            pkgs.insert(
+                "node_modules/mid-pkg".to_owned(),
+                serde_json::json!({
+                    "version": "1.0.0",
+                    "resolved": registry.url("/mid-pkg/-/mid-pkg-1.0.0.tgz"),
+                    "integrity": mid_int.to_sri(),
+                    "dependencies": { "remote-pkg": remote_url }
+                }),
+            );
+        }
+        pkgs.insert("node_modules/remote-pkg".to_owned(), remote_entry);
+        let lock = serde_json::json!({
+            "name": "remote-app",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": pkgs
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let stub_opt = node_options_for_hook(&stub);
+    let hooked_opt = format!("{} {stub_opt}", node_options_for_hook(&hook_path));
+
+    // 1. Warm & cold Fast-Path under `allow-remote=root` (root dependency) and `allow-remote=all`.
+    let v_dir = tmp.path().join("v-root");
+    let h_cold_dir = tmp.path().join("h-cold-root");
+    let h_warm_dir = tmp.path().join("h-warm-root");
+    let remote_sri = remote_int.to_sri();
+    write_proj(&v_dir, Some(&remote_sri), false);
+    write_proj(&h_cold_dir, Some(&remote_sri), false);
+    write_proj(&h_warm_dir, Some(&remote_sri), false);
+
+    let v_out = isolated_npm_cmd(&v_dir, &scratch, &cache_dir)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "root")
+        .env("NODE_OPTIONS", &stub_opt)
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .output()
+        .unwrap();
+    assert!(
+        v_out.status.success(),
+        "vanilla remote ci failed: {}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+    let v_tree = snapshot_tree(&v_dir.join("node_modules"));
+
+    // Cold cache (empty cache + empty store) takes prefetch -> done.
+    let empty_cache = tmp.path().join("empty-cache");
+    fs::create_dir_all(&empty_cache).unwrap();
+    let h_prefetch = isolated_npm_cmd(&h_cold_dir, &scratch, &empty_cache)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "root")
+        .env("NODE_OPTIONS", &hooked_opt)
+        .env("NPM_REFLINK_DIR", &store_dir)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .output()
+        .unwrap();
+    let h_prefetch_err = String::from_utf8_lossy(&h_prefetch.stderr);
+    assert!(
+        h_prefetch.status.success(),
+        "hook prefetch remote ci failed:\n{h_prefetch_err}"
+    );
+    assert!(
+        h_prefetch_err.contains("fast-path status=prefetch")
+            && h_prefetch_err.contains("fast-path status=done"),
+        "expected prefetch then done, got:\n{h_prefetch_err}"
+    );
+    assert_trees_match_npm(
+        &v_tree,
+        &snapshot_tree(&h_cold_dir.join("node_modules")),
+        true,
+    );
+
+    // Warm store hits directly without touching the remote stub.
+    let h_warm = isolated_npm_cmd(&h_warm_dir, &scratch, &empty_cache)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "root")
+        .env("NODE_OPTIONS", &hooked_opt)
+        .env("NPM_REFLINK_DIR", &store_dir)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .env("FAKE_REMOTE_HTTP_URL", &missing_http_url)
+        .output()
+        .unwrap();
+    let h_warm_err = String::from_utf8_lossy(&h_warm.stderr);
+    assert!(h_warm.status.success(), "hook warm failed:\n{h_warm_err}");
+    assert!(
+        h_warm_err.contains("fast-path status=done"),
+        "expected fast-path status=done, got:\n{h_warm_err}"
+    );
+    assert_trees_match_npm(
+        &v_tree,
+        &snapshot_tree(&h_warm_dir.join("node_modules")),
+        true,
+    );
+
+    // 2. Tampered tarball bytes give npm's integrity error and never install unverified bytes.
+    let v_tamper = tmp.path().join("v-tamper");
+    let h_tamper = tmp.path().join("h-tamper");
+    let tamper_store = tmp.path().join("tamper-store");
+    let tamper_cache = tmp.path().join("tamper-cache");
+    let h_tamper_cache = tmp.path().join("h-tamper-cache");
+    fs::create_dir_all(&tamper_store).unwrap();
+    fs::create_dir_all(&tamper_cache).unwrap();
+    fs::create_dir_all(&h_tamper_cache).unwrap();
+    write_proj(&v_tamper, Some(&remote_sri), false);
+    write_proj(&h_tamper, Some(&remote_sri), false);
+    let v_tamper_out = isolated_npm_cmd(&v_tamper, &scratch, &tamper_cache)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "all")
+        .env("npm_config_fetch_retries", "0")
+        .env("NODE_OPTIONS", &stub_opt)
+        .env("FAKE_REMOTE_HTTP_URL", &tampered_http_url)
+        .output()
+        .unwrap();
+    let h_tamper_out = isolated_npm_cmd(&h_tamper, &scratch, &h_tamper_cache)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "all")
+        .env("npm_config_fetch_retries", "0")
+        .env("NODE_OPTIONS", &hooked_opt)
+        .env("NPM_REFLINK_DIR", &tamper_store)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .env("FAKE_REMOTE_HTTP_URL", &tampered_http_url)
+        .output()
+        .unwrap();
+    assert!(!v_tamper_out.status.success());
+    assert_eq!(v_tamper_out.status.code(), h_tamper_out.status.code());
+    assert!(
+        String::from_utf8_lossy(&h_tamper_out.stderr).contains("EINTEGRITY"),
+        "expected EINTEGRITY, got:\n{}",
+        String::from_utf8_lossy(&h_tamper_out.stderr)
+    );
+    assert!(!h_tamper.join("node_modules/remote-pkg").exists());
+
+    // 3. On npm 12+, `allow-remote=none` and transitive `allow-remote=root` fail identically.
+    if npm_major_version().is_some_and(|m| m >= 12) {
+        for (label, transitive, mode) in
+            [("none", false, "none"), ("transitive-root", true, "root")]
+        {
+            let v_deny = tmp.path().join(format!("v-deny-{label}"));
+            let h_deny = tmp.path().join(format!("h-deny-{label}"));
+            write_proj(&v_deny, Some(&remote_sri), transitive);
+            write_proj(&h_deny, Some(&remote_sri), transitive);
+            let v_out = isolated_npm_cmd(&v_deny, &scratch, &cache_dir)
+                .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+                .env("npm_config_allow_remote", mode)
+                .env("npm_config_registry", registry.url(""))
+                .env("NODE_OPTIONS", &stub_opt)
+                .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+                .output()
+                .unwrap();
+            let h_out = isolated_npm_cmd(&h_deny, &scratch, &cache_dir)
+                .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+                .env("npm_config_allow_remote", mode)
+                .env("npm_config_registry", registry.url(""))
+                .env("NODE_OPTIONS", &hooked_opt)
+                .env("NPM_REFLINK_DIR", &store_dir)
+                .env("NPM_REFLINK_DEBUG", "1")
+                .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+                .output()
+                .unwrap();
+            assert!(!v_out.status.success(), "{label}: vanilla should fail");
+            assert_eq!(
+                v_out.status.code(),
+                h_out.status.code(),
+                "{label} exit code mismatch"
+            );
+            let h_err = String::from_utf8_lossy(&h_out.stderr);
+            assert!(
+                h_err.contains("EALLOWREMOTE"),
+                "{label}: expected EALLOWREMOTE in:\n{h_err}"
+            );
+        }
+    }
+
+    // 4. Remote URL query string differences (`?v=2` vs `?v=1`) fall back cleanly rather than
+    //    installing the cached `?v=1` tarball from the warm store.
+    let q_dir = tmp.path().join("query-mismatch");
+    let v_q_dir = tmp.path().join("vanilla-query-mismatch");
+    for d in [&v_q_dir, &q_dir] {
+        write_proj(d, Some(&remote_sri), false);
+        fs::write(
+            d.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "remote-app",
+                "version": "1.0.0",
+                "dependencies": { "remote-pkg": "https://cdn.example.test/remote-pkg-1.0.0.tgz?v=2" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let v_q = isolated_npm_cmd(&v_q_dir, &scratch, &cache_dir)
+        .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "all")
+        .env("NODE_OPTIONS", &stub_opt)
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .env("FAKE_REMOTE_V2_HTTP_URL", &tampered_http_url)
+        .output()
+        .unwrap();
+    let h_q = isolated_npm_cmd(&q_dir, &scratch, &cache_dir)
+        .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "all")
+        .env("NODE_OPTIONS", &hooked_opt)
+        .env("NPM_REFLINK_DIR", &store_dir)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .env("FAKE_REMOTE_V2_HTTP_URL", &tampered_http_url)
+        .output()
+        .unwrap();
+    let h_q_err = String::from_utf8_lossy(&h_q.stderr);
+    assert!(
+        v_q.status.success(),
+        "vanilla query mismatch install failed: {}",
+        String::from_utf8_lossy(&v_q.stderr)
+    );
+    assert_eq!(v_q.status.code(), h_q.status.code());
+    assert!(
+        h_q_err.contains("fast-path status=fallback"),
+        "expected fallback on query mismatch, got:\n{h_q_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(q_dir.join("node_modules/remote-pkg/index.js")).unwrap(),
+        "module.exports = 'tampered';\n",
+        "must install v=2 artifact rather than warm v=1 artifact"
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&v_q_dir.join("node_modules")),
+        &snapshot_tree(&q_dir.join("node_modules")),
+        false,
+    );
+
+    // 5. `npm-package-arg` rejects a `npm:` alias of a remote tarball, so with the tarball warm in
+    //    the store the hook must still fall back and let npm fail without creating `node_modules`.
+    let alias_spec = format!("npm:remote-pkg@{remote_url}");
+    let v_alias = tmp.path().join("vanilla-remote-alias");
+    let h_alias = tmp.path().join("hook-remote-alias");
+    for d in [&v_alias, &h_alias] {
+        write_proj(d, Some(&remote_sri), false);
+        for file in ["package.json", "package-lock.json"] {
+            let raw = fs::read_to_string(d.join(file)).unwrap();
+            let replaced = raw.replace(
+                &format!("\"remote-pkg\": \"{remote_url}\""),
+                &format!("\"remote-pkg\": \"{alias_spec}\""),
+            );
+            assert_ne!(raw, replaced, "{file} should declare the alias");
+            fs::write(d.join(file), replaced).unwrap();
+        }
+    }
+    let alias_args = ["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
+    let v_alias_out = isolated_npm_cmd(&v_alias, &scratch, &cache_dir)
+        .args(alias_args)
+        .env("npm_config_allow_remote", "all")
+        .env("NODE_OPTIONS", &stub_opt)
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .output()
+        .unwrap();
+    let h_alias_out = isolated_npm_cmd(&h_alias, &scratch, &cache_dir)
+        .args(alias_args)
+        .env("npm_config_allow_remote", "all")
+        .env("NODE_OPTIONS", &hooked_opt)
+        .env("NPM_REFLINK_DIR", &store_dir)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .output()
+        .unwrap();
+    let v_alias_err = String::from_utf8_lossy(&v_alias_out.stderr);
+    let h_alias_err = String::from_utf8_lossy(&h_alias_out.stderr);
+    let alias_error = "aliases only work for registry deps";
+    assert!(
+        !v_alias_out.status.success() && v_alias_err.contains(alias_error),
+        "vanilla npm should reject the remote alias:\n{v_alias_err}"
+    );
+    assert_eq!(
+        v_alias_out.status.code(),
+        h_alias_out.status.code(),
+        "remote alias exit code mismatch:\n{h_alias_err}"
+    );
+    assert!(
+        h_alias_err.contains("fast-path status=fallback") && h_alias_err.contains(alias_error),
+        "expected the remote alias to fall back with npm's error, got:\n{h_alias_err}"
+    );
+    assert!(
+        !v_alias.join("node_modules").exists() && !h_alias.join("node_modules").exists(),
+        "a rejected remote alias must not create node_modules"
     );
 }

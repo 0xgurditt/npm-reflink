@@ -415,16 +415,82 @@ function writeInterrupted(startedAt, state, { color = true, silent = false } = {
   }
 }
 
+// The `npm warn <title>` prefix of npm's display: `npm` bold, `warn` yellow, the title bright
+// blue, when `paint`.
+function warnPrefix(title, paint) {
+  return paint
+    ? ['\x1b[1mnpm\x1b[22m', '\x1b[33mwarn\x1b[39m', `\x1b[94m${title}\x1b[39m`]
+    : ['npm', 'warn', title];
+}
+
 // Writes `npm warn deprecated <id>: <message>` to stderr the way npm's display does, for when
 // npm hasn't loaded: `npm` bold, `warn` yellow, `deprecated` bright blue, when stderr is a TTY
 // and color is on.
 function writeDeprecations(deprecations, color) {
   const paint = color && process.stderr.isTTY && !process.env.NO_COLOR;
-  const prefix = paint
-    ? '\x1b[1mnpm\x1b[22m \x1b[33mwarn\x1b[39m \x1b[94mdeprecated\x1b[39m'
-    : 'npm warn deprecated';
+  const prefix = warnPrefix('deprecated', paint).join(' ');
   for (const { id, message } of deprecations) {
     process.stderr.write(`${prefix} ${id}: ${message}\n`);
+  }
+}
+
+// The `engineWarnings` a Fast-Path result lists: what Arborist's `#checkEngineAndPlatform` logs
+// for each node whose `engines` the runtime fails, without `engine-strict`, as the arguments of its
+// `log.warn('EBADENGINE', 'Unsupported engine', { package, required, current })`. `required`
+// keeps the key order of the lockfile or `package.json`, as npm prints it.
+function resultEngineWarnings(result) {
+  if (!Array.isArray(result.engineWarnings)) {
+    return [];
+  }
+  const out = [];
+  for (const w of result.engineWarnings) {
+    if (!w || typeof w.requiredJson !== 'string') {
+      continue;
+    }
+    let required;
+    try {
+      required = JSON.parse(w.requiredJson);
+    } catch {
+      continue;
+    }
+    const str = (v) => (typeof v === 'string' ? v : undefined);
+    out.push([
+      'Unsupported engine',
+      { package: str(w.id), required, current: { node: str(w.node), npm: str(w.npm) } },
+    ]);
+  }
+  return out;
+}
+
+// Writes the `EBADENGINE` warnings to stderr the way npm's display does, for when npm hasn't
+// loaded: npm's own `lib/utils/format.js` lays out and cleans the lines, with its colors when
+// stderr is a TTY and color is on.
+function writeEngineWarnings(npmDir, warnings, color) {
+  if (warnings.length === 0) {
+    return;
+  }
+  const paint = Boolean(color && process.stderr.isTTY && !process.env.NO_COLOR);
+  const prefix = warnPrefix('EBADENGINE', paint);
+  let format;
+  try {
+    format = require(require('node:path').join(npmDir, 'lib', 'utils', 'format.js'))
+      .formatWithOptions;
+  } catch {
+    format = null;
+  }
+  for (const args of warnings) {
+    if (typeof format === 'function') {
+      process.stderr.write(format({ colors: paint, prefix }, ...args));
+      continue;
+    }
+    const head = prefix.join(' ');
+    const text = require('node:util').formatWithOptions({ colors: paint }, ...args);
+    process.stderr.write(
+      text
+        .split(/\r?\n/)
+        .map((l) => `${head}${l ? ' ' : ''}${l}\n`)
+        .join(''),
+    );
   }
 }
 
@@ -4906,10 +4972,12 @@ function isPlainJsonObject(value) {
 }
 
 // Post-resolve Fast-Path Install (#146): why it can't take this `Arborist.prototype.reify(options)`
-// call, checked before anything resolves, or `null`. It takes a bare local `npm install` only:
-// whatever else reify does there (saving `package.json` for named or removed packages, filtering
-// workspaces, printing each change of the diff) stays npm's. `env` is npm's environment, where
-// npm exports `npm_command` and each non-default config as `npm_config_<key>`.
+// call, checked before anything resolves, or `null`. It takes a bare local `npm install` or
+// `npm ci` only: whatever else reify does there (saving `package.json` for named or removed
+// packages, filtering workspaces, printing each change of the diff) stays npm's. `npm ci` has
+// resolved and validated its lockfile and emptied `node_modules` by the time it calls reify.
+// `env` is npm's environment, where npm exports `npm_command` and each non-default config as
+// `npm_config_<key>`.
 function postResolveOptionsDecline(arb, options = {}, env = process.env) {
   if (!arb || typeof arb !== 'object' || typeof arb.path !== 'string' || arb.path === '') {
     return 'no project path';
@@ -4918,7 +4986,7 @@ function postResolveOptionsDecline(arb, options = {}, env = process.env) {
   const call = isPlainJsonObject(options) ? options : {};
   const opts = { ...base, ...call };
   const named = (value) => (Array.isArray(value) ? value.length > 0 : Boolean(value));
-  if (env.npm_command !== 'install') {
+  if (env.npm_command !== 'install' && env.npm_command !== 'ci') {
     return `npm ${env.npm_command || 'without a command'}`;
   }
   if (opts.global) {
@@ -5009,8 +5077,9 @@ function postResolveTreeDecline(arb, tree, { ignoreScripts = false } = {}) {
     if (node.patched || node.packageExtensionsApplied || node.npmExtensionApplied) {
       return `extended ${node.location}`;
     }
+    // `diff.js` treats an inert node as absent, so reify never unpacks it to read its bundle.
     const bundled = node.package && node.package.bundleDependencies;
-    if (!node.isProjectRoot && bundled && bundled.length) {
+    if (!node.isProjectRoot && !node.inert && bundled && bundled.length) {
       let loaded = false;
       for (const child of node.children.values()) {
         if (child.inBundle) {
@@ -9448,8 +9517,10 @@ function installExtractHook(
       if (linked && !(readReifySource() || '').includes('#linkedIdealForAudit')) {
         return decline("this npm's linked reify");
       }
-      // reify replaces a `node_modules` that isn't a folder before it resolves.
-      let fresh = false;
+      // reify replaces a `node_modules` that isn't a folder before it resolves. `npm ci` has
+      // emptied it already, so its install starts from no tree.
+      const ci = process.env.npm_command === 'ci';
+      let fresh = ci;
       try {
         if (!fs.lstatSync(path.join(arb.path, 'node_modules')).isDirectory()) {
           return decline('node_modules is not a folder');
@@ -9483,7 +9554,19 @@ function installExtractHook(
         // each) or downloading. Without a tree, reify extracts each download as soon as it
         // arrives, while the Fast-Path would wait for the last one before it materializes the
         // whole tree, so a fresh install with downloads left is npm's. Over an existing tree, the
-        // Fast-Path waits for them and replaces only what changed.
+        // Fast-Path waits for them and replaces only what changed. A cold `npm ci` hands over to
+        // npm as soon as one download is under way, without waiting for the lookups.
+        const downloading = (node) => {
+          const sha512 = pickSha512(node.integrity);
+          return Boolean(sha512 && resolveDownloading.has(sha512));
+        };
+        if (ci) {
+          for (const node of tree.inventory.values()) {
+            if (downloading(node)) {
+              return why_(`no node_modules and still downloading ${node.location}`);
+            }
+          }
+        }
         const lookups = [];
         for (const node of tree.inventory.values()) {
           const sha512 = pickSha512(node.integrity);
@@ -11428,6 +11511,7 @@ function installExtractHook(
             ...ctx.opts,
             resolved: req.resolved,
             ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
+            ...(req.isRoot ? { _isRoot: true } : {}),
             // A failure sends the install to npm, which fetches with its own retries.
             retry: { ...ctx.opts.retry, retries: 0 },
           },
@@ -12149,12 +12233,17 @@ function installExtractHook(
     const deprecations = showsWarnings(result.loglevel || 'notice')
       ? resultDeprecations(result, () => npmTextCleaner(npmDir))
       : [];
+    // npm logs these building the ideal tree, before anything it installs.
+    const engineWarnings = resultEngineWarnings(result);
     const writeSummary = (where, count, options = {}) => {
       const { silentNow = silent, colorNow = result.color !== false, warnedByNpm = false } =
         options;
       // The summary takes the progress display's place.
       if (ui) {
         ui.close();
+      }
+      if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
+        writeEngineWarnings(npmDir, engineWarnings, colorNow);
       }
       const write = options.write || ((line) => process.stdout.write(`${line}\n`));
       const mode = installUiMode({ silent: silentNow, color: colorNow });
@@ -12341,6 +12430,10 @@ function installExtractHook(
           }
 
           process.env.npm_command = parsed.command;
+          // What Arborist would have logged building the ideal tree, through npm's log.
+          for (const args of engineWarnings) {
+            log.warn('EBADENGINE', ...args);
+          }
           // What pacote would have logged extracting the Git dependencies, through npm's log.
           for (const message of gitWarnings) {
             log.warn(message);

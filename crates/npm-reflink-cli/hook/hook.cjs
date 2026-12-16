@@ -473,7 +473,9 @@ function resultConfigWarnings(result, env = process.env) {
   const warnings = result.configWarnings.filter(
     (w) => w && typeof w.message === 'string' && typeof w.source === 'string',
   );
-  const envOrder = new Map();
+  // Built like `Config#loadEnv`'s `conf`, so its keys come in the order npm checks them: a plain
+  // object lists array-index keys (`npm_config_1`) first.
+  const conf = Object.create(null);
   for (const name of Object.keys(env)) {
     if (!/^npm_config_/i.test(name) || env[name] === '') {
       continue;
@@ -482,10 +484,9 @@ function resultConfigWarnings(result, env = process.env) {
     if (!key.startsWith('//')) {
       key = key.replace(/(?!^)_/g, '-').toLowerCase();
     }
-    if (!envOrder.has(key)) {
-      envOrder.set(key, envOrder.size);
-    }
+    conf[key] = true;
   }
+  const envOrder = new Map(Object.keys(conf).map((key, idx) => [key, idx]));
   const envWarnings = warnings
     .filter((w) => w.source === 'env')
     .sort(
@@ -12477,6 +12478,22 @@ function installExtractHook(
           // starts none. npm 11.2 to 11.9 logged them as it loaded.
           if (typeof npm.config.logWarnings === 'function') {
             npm.config.logWarnings();
+          }
+          // npm 12+ (`BaseCommand.validateCli`) reports file config unknowns after `npm.load()`,
+          // rather than queuing them inside `Config#logWarnings()`.
+          if (
+            typeof npm.config.getUnknownConfigs === 'function' &&
+            !npm.config.get('strict-npmrc')
+          ) {
+            for (const where of ['builtin', 'project', 'user', 'global']) {
+              for (const u of npm.config.getUnknownConfigs(where)) {
+                const display = u.baseKey ? `"${u.baseKey}" (${u.key})` : `"${u.key}"`;
+                log.warn(
+                  `Unknown ${u.where} config ${display}. This will stop working in the next ` +
+                    'major version of npm. See `npm help npmrc` for supported config options.',
+                );
+              }
+            }
           }
           // What Arborist would have logged building the ideal tree, through npm's log.
           for (const args of engineWarnings) {

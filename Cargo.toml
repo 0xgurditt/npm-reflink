@@ -4,6 +4,7 @@ members = [
   "crates/npm-reflink-core",
   "crates/npm-reflink-fs",
   "crates/npm-reflink-cli",
+  "crates/npm-reflink-lint",
 ]
 
 [workspace.package]
@@ -38,6 +39,7 @@ thiserror = "2"
 unexpected_cfgs = "warn"
 
 [workspace.lints.clippy]
+self_named_module_files = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 

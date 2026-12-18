@@ -1,15 +1,60 @@
 use super::*;
 
+#[derive(Debug)]
+pub struct TrashBatch {
+    name: OsString,
+    dir: PathBuf,
+    parked: usize,
+}
+
+impl TrashBatch {
+    pub fn park(&mut self, displaced: &Path) -> io::Result<()> {
+        ensure_displaced_dir(displaced)?;
+        let _ = ensure_dir_owner_writable(displaced);
+        fs::rename(displaced, self.dir.join(self.parked.to_string()))?;
+        self.parked += 1;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Option<OsString> {
+        if self.parked == 0 {
+            let _ = fs::remove_dir(&self.dir);
+            return None;
+        }
+        Some(self.name)
+    }
+}
+
 impl Store {
     pub fn park_for_deletion(&self, displaced: &Path) -> io::Result<OsString> {
-        let displaced_meta = fs::symlink_metadata(displaced)?;
-        if !displaced_meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "displaced path is not a directory",
-            ));
-        }
+        ensure_displaced_dir(displaced)?;
+        let trash_dir = self.prepare_trash_dir()?;
 
+        let _ = ensure_dir_owner_writable(displaced);
+
+        let name = next_trash_entry_name();
+        let dst = trash_dir.join(&name);
+        fs::rename(displaced, &dst)?;
+        #[cfg(not(unix))]
+        if let Ok(file) = entry::open_for_set_times(&dst) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        Ok(name)
+    }
+
+    pub fn open_trash_batch(&self) -> io::Result<TrashBatch> {
+        let trash_dir = self.prepare_trash_dir()?;
+        let name = next_trash_entry_name();
+        let dir = trash_dir.join(&name);
+        create_private_dir(&dir)?;
+        Ok(TrashBatch {
+            name,
+            dir,
+            parked: 0,
+        })
+    }
+
+    fn prepare_trash_dir(&self) -> io::Result<PathBuf> {
         let version_dir = self.root.join(STORE_VERSION_DIR);
         let trash_dir = self.trash_dir();
         let ensure_not_symlink = |dir: &Path| -> io::Result<()> {
@@ -34,22 +79,7 @@ impl Store {
         }
         create_trash_dir(&trash_dir)?;
         verify_private_trash_dir(&trash_dir)?;
-
-        let _ = ensure_dir_owner_writable(displaced);
-
-        let pid = std::process::id();
-        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let name = format!("{TRASH_ENTRY_PREFIX}{pid}-{nanos:08x}{seq:08x}");
-        let dst = trash_dir.join(&name);
-        fs::rename(displaced, &dst)?;
-        #[cfg(not(unix))]
-        if let Ok(file) = entry::open_for_set_times(&dst) {
-            let _ = file.set_modified(SystemTime::now());
-        }
-        Ok(OsString::from(name))
+        Ok(trash_dir)
     }
 
     pub fn remove_trash_entry(&self, name: &OsStr) -> io::Result<()> {
@@ -85,7 +115,7 @@ impl Store {
         }
         let target = trash_dir.join(name_str);
         match fs::symlink_metadata(&target) {
-            Ok(meta) if meta.is_dir() => remove_tree_force(&target),
+            Ok(meta) if meta.is_dir() => remove_trash_tree(&target),
             Ok(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "trash target is a symlink or not a directory",
@@ -96,24 +126,55 @@ impl Store {
     }
 }
 
-#[cfg(unix)]
-fn create_trash_dir(trash_dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
+fn ensure_displaced_dir(displaced: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(displaced)?.is_dir() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "displaced path is not a directory",
+    ))
+}
 
-    match fs::DirBuilder::new().mode(0o700).create(trash_dir) {
+fn remove_trash_tree(target: &Path) -> io::Result<()> {
+    let mut first_child_error = None;
+    if let Ok(children) = fs::read_dir(target) {
+        for child in children.flatten() {
+            if let Err(err) = remove_tree_force(&child.path()) {
+                first_child_error.get_or_insert(err);
+            }
+        }
+    }
+    remove_tree_force(target).map_err(|err| first_child_error.unwrap_or(err))
+}
+
+fn next_trash_entry_name() -> OsString {
+    let pid = std::process::id();
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    OsString::from(format!("{TRASH_ENTRY_PREFIX}{pid}-{nanos:08x}{seq:08x}"))
+}
+
+fn create_trash_dir(trash_dir: &Path) -> io::Result<()> {
+    match create_private_dir(trash_dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(err) => Err(err),
     }
 }
 
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
 #[cfg(not(unix))]
-fn create_trash_dir(trash_dir: &Path) -> io::Result<()> {
-    match fs::create_dir(trash_dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err),
-    }
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir(dir)
 }
 
 #[cfg(unix)]

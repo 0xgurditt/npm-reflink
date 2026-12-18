@@ -20,17 +20,19 @@ pub(super) fn check_plan_supported(plan: &Plan) -> Result<(), String> {
     if plan.is_linked() && !plan.materialize_bin_edits.is_empty() {
         return Err("npm saves package-lock.json differently after an update".to_owned());
     }
-    if let Some(node) = plan.nodes.iter().find(|node| {
-        node.in_bundle
-            || node.has_bundle_dependencies
-            || matches!(node.kind, PlannedNodeKind::Bundled { .. })
-    }) {
-        return Err(format!("`{}` is a bundled dependency", node.path));
-    }
     Ok(())
 }
 
+pub(super) fn touches_bundle(node: &PlannedNode) -> bool {
+    node.in_bundle
+        || node.has_bundle_dependencies
+        || matches!(node.kind, PlannedNodeKind::Bundled { .. })
+}
+
 pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> bool {
+    if entry.in_bundle != node.in_bundle {
+        return false;
+    }
     match &node.kind {
         PlannedNodeKind::Link { link_target } => {
             entry.link
@@ -71,7 +73,20 @@ pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> b
                     entry.resolved.as_deref(),
                 )
         }
-        PlannedNodeKind::Bundled { .. } => false,
+        PlannedNodeKind::Bundled {
+            resolved,
+            integrity,
+            ..
+        } => {
+            !entry.link
+                && entry.version.as_deref() == node.version.as_deref()
+                && same_bits(
+                    integrity.as_deref(),
+                    entry.integrity.as_deref(),
+                    resolved.as_deref(),
+                    entry.resolved.as_deref(),
+                )
+        }
     }
 }
 
@@ -104,6 +119,9 @@ pub(super) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool
     let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
         return true;
     };
+    if matches!(node.kind, PlannedNodeKind::Bundled { .. }) && !plan.rebuild_bundle {
+        return true;
+    }
     let is_link = matches!(node.kind, PlannedNodeKind::Link { .. });
     plan.bin_path_bins(node).iter().all(|(name, target)| {
         fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok()

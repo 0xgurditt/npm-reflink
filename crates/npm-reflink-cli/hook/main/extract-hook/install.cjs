@@ -110,6 +110,49 @@ function installExtractHook(
     return promise;
   }
 
+  const isolatedPackages = new Map();
+  function isolatePackageOnce(prefix, dir, opts) {
+    const resolvedDir = path.resolve(dir);
+    if (!resolvedDir.split(path.sep).includes('node_modules')) {
+      return Promise.resolve();
+    }
+    if (isolatedPackages.has(resolvedDir)) {
+      return isolatedPackages.get(resolvedDir);
+    }
+    const promise = (async () => {
+      if (!fs.existsSync(resolvedDir)) {
+        return;
+      }
+      let cwd = path.resolve(prefix);
+      let pkgDir = resolvedDir;
+      if (!pkgDir.startsWith(`${cwd}${path.sep}`)) {
+        cwd = fs.realpathSync(cwd);
+        pkgDir = fs.realpathSync(pkgDir);
+      }
+      const umask = typeof opts.umask === 'number' ? opts.umask : undefined;
+      let failure = 'worker unavailable';
+      try {
+        ensureClient(opts);
+        if (x.client && !x.client.dead) {
+          const res = await x.client.request({ op: 'isolate-package', cwd, dir: pkgDir, umask });
+          if (res && res.ok) {
+            if (res.isolated) {
+              debugLog(`isolated hardlinked package before its scripts: ${pkgDir}`);
+            }
+            return;
+          }
+          failure = res ? res.error : 'no answer';
+        }
+      } catch (err) {
+        failure = err && err.message;
+      }
+      const detached = detachSharedFiles(fs, path, pkgDir, umask);
+      debugLog(`isolate-package failed for ${pkgDir} (${failure}); detached ${detached} files`);
+    })();
+    isolatedPackages.set(resolvedDir, promise);
+    return promise;
+  }
+
   let arboristLib = null;
   let rebuildUnloaded = false;
   x.reifyInterrupted = null;
@@ -124,6 +167,7 @@ function installExtractHook(
     path,
     npmConfig,
     isolateTreeOnce,
+    isolatePackageOnce,
     rebuildUnloaded,
     storeExtractedDirs,
     fs,
@@ -165,4 +209,52 @@ function installExtractHook(
   attachGitExtract(x);
   installPacoteExtract(x);
   return stats;
+}
+
+function detachSharedFiles(fs, path, dir, npmUmask) {
+  const mask = typeof npmUmask === 'number' ? npmUmask & 0o777 : 0o022;
+  let detached = 0;
+  let attempt = 0;
+  const walk = (current) => {
+    for (const dirent of fs.readdirSync(current, { withFileTypes: true })) {
+      if (dirent.name === 'node_modules') {
+        continue;
+      }
+      const full = path.join(current, dirent.name);
+      if (dirent.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!dirent.isFile()) {
+        continue;
+      }
+      const stat = fs.lstatSync(full);
+      if (stat.nlink < 2) {
+        continue;
+      }
+      let tmp = null;
+      while (tmp === null) {
+        const candidate = path.join(current, `.npm-reflink-iso-${process.pid}-${attempt}`);
+        attempt += 1;
+        try {
+          fs.copyFileSync(full, candidate, fs.constants.COPYFILE_EXCL);
+          tmp = candidate;
+        } catch (err) {
+          if (!err || err.code !== 'EEXIST') {
+            throw err;
+          }
+        }
+      }
+      try {
+        fs.chmodSync(tmp, ((0o666 | (stat.mode & 0o111)) & ~mask) | 0o600);
+        fs.renameSync(tmp, full);
+      } catch (err) {
+        fs.rmSync(tmp, { force: true });
+        throw err;
+      }
+      detached += 1;
+    }
+  };
+  walk(dir);
+  return detached;
 }

@@ -120,34 +120,74 @@ pub(crate) fn linked_install_scripts(
             unpacked.push((node.path.as_str(), integrity.as_str()));
         }
     }
-    let read: Vec<(String, bool)> = unpacked
+    if unpacked.is_empty() {
+        return Ok(out);
+    }
+    let mut located: Vec<(&str, &StoreEntry)> = Vec::with_capacity(unpacked.len());
+    for (location, integrity) in unpacked {
+        let integrity = Integrity::parse(integrity).map_err(Box::new)?;
+        let entry = entries
+            .get(&integrity)
+            .ok_or_else(|| FastPathError::MissingStoreEntry {
+                integrity: integrity.to_string(),
+                path: store.entry_path(&integrity),
+            })?;
+        located.push((location, entry));
+    }
+    let wanted: BTreeSet<Integrity> = located
+        .iter()
+        .map(|(_, entry)| *entry.integrity())
+        .collect();
+    let recorded = store.read_install_script_record(&wanted);
+    let mut misses: Vec<(&str, &StoreEntry)> = Vec::new();
+    for (location, entry) in located {
+        match recorded
+            .as_ref()
+            .and_then(|recorded| recorded.get(entry.integrity()))
+        {
+            Some(has) => {
+                out.insert(location.to_owned(), has);
+            }
+            None => misses.push((location, entry)),
+        }
+    }
+    let read: Vec<(&str, Integrity, bool)> = misses
         .par_iter()
-        .map(|&(location, integrity)| {
-            let integrity = Integrity::parse(integrity).map_err(Box::new)?;
-            let entry =
-                entries
-                    .get(&integrity)
-                    .ok_or_else(|| FastPathError::MissingStoreEntry {
-                        integrity: integrity.to_string(),
-                        path: store.entry_path(&integrity),
-                    })?;
-            let path = entry.path().join("package.json");
-            let read_err = |source| FastPathError::Io {
-                operation: "read_store_package_json",
-                path: path.clone(),
-                source,
-            };
-            let bytes = fs::read(&path).map_err(read_err)?;
-            let pkg: UnpackedScripts = serde_json::from_slice(&bytes)
-                .map_err(|err| read_err(io::Error::new(io::ErrorKind::InvalidData, err)))?;
+        .map(|&(location, entry)| {
             Ok((
-                location.to_owned(),
-                unpacked_has_install_script(pkg.scripts.as_ref()),
+                location,
+                *entry.integrity(),
+                store_entry_has_install_script(entry)?,
             ))
         })
         .collect::<Result<_, FastPathError>>()?;
-    out.extend(read);
+    if recorded.is_some() {
+        let mut learned: Vec<(Integrity, bool)> = read
+            .iter()
+            .map(|&(_, integrity, has)| (integrity, has))
+            .collect();
+        learned.sort_unstable();
+        learned.dedup();
+        let _ = store.record_install_scripts(&learned);
+    }
+    out.extend(
+        read.into_iter()
+            .map(|(location, _, has)| (location.to_owned(), has)),
+    );
     Ok(out)
+}
+
+fn store_entry_has_install_script(entry: &StoreEntry) -> Result<bool, FastPathError> {
+    let path = entry.path().join("package.json");
+    let read_err = |source| FastPathError::Io {
+        operation: "read_store_package_json",
+        path: path.clone(),
+        source,
+    };
+    let bytes = fs::read(&path).map_err(read_err)?;
+    let pkg: UnpackedScripts = serde_json::from_slice(&bytes)
+        .map_err(|err| read_err(io::Error::new(io::ErrorKind::InvalidData, err)))?;
+    Ok(unpacked_has_install_script(pkg.scripts.as_ref()))
 }
 
 #[derive(Deserialize)]

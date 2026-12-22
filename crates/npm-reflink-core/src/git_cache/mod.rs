@@ -25,7 +25,7 @@ const SECRET_FILE_NAME: &str = "hmac-key";
 
 const SECRET_LEN: usize = 32;
 
-const KEY_VERSION: u32 = 6;
+const KEY_VERSION: u32 = 5;
 
 static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
